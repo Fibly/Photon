@@ -102,12 +102,20 @@ pub struct PlaybackEngine {
     /// seek-epoch update) and are dropped until a frame near the target
     /// renders, so they cannot park pacing on a multi-second `Wait`.
     seek_settle: Option<SeekSettle>,
+    /// No frame has reached the renderer since the current source loaded.
+    /// A slow first decode can finish after the clock has already advanced,
+    /// making the frame look "late"; dropping it leaves the player blank
+    /// until the next frame — and a still image has no next frame. The first
+    /// frame is therefore always presented.
+    awaiting_first_video_frame: bool,
 }
 
 /// How far from the seek target a frame may sit and still count as fresh.
 /// Pre-target frames decoded to establish the reference chain are dropped
-/// by this check until playback reaches the target.
-const SEEK_SETTLE_TOLERANCE: Duration = Duration::from_millis(500);
+/// by this check until playback reaches the target. Kept small so a seek
+/// lands on the frame the scrubber's preview showed: with a generous
+/// window, the first presented frame can sit visibly before the target.
+const SEEK_SETTLE_TOLERANCE: Duration = Duration::from_millis(150);
 /// Wall-clock safety bound so settle mode can never wedge on paused or
 /// pathological content. Normally the settle ends much earlier: either a
 /// frame near the target renders, or the playback clock advances past the
@@ -167,6 +175,7 @@ impl PlaybackEngine {
             channels,
             pending_video: None,
             seek_settle: None,
+            awaiting_first_video_frame: true,
         }
     }
 
@@ -255,6 +264,7 @@ impl PlaybackEngine {
             EngineCommand::Load { source: _ } => {
                 self.pending_video = None;
                 self.seek_settle = None;
+                self.awaiting_first_video_frame = true;
                 self.clock.seek(MediaTime::ZERO);
                 self.clock.pause();
             }
@@ -316,6 +326,7 @@ impl PlaybackEngine {
             // and drop the reference-chain residue before it.
             if settle.is_some_and(|active| active.reached(pts)) {
                 self.seek_settle = None;
+                self.awaiting_first_video_frame = false;
                 self.channels
                     .renderer_video_tx
                     .send(frame.into())
@@ -350,6 +361,7 @@ impl PlaybackEngine {
                 }
                 // First frame at/after the target window: the seek has settled.
                 self.seek_settle = None;
+                self.awaiting_first_video_frame = false;
                 self.channels
                     .renderer_video_tx
                     .send(frame.into())
@@ -369,7 +381,25 @@ impl PlaybackEngine {
                 self.pending_video = Some(frame);
                 Ok(EngineTick::Pacing { delay })
             }
-            FrameSyncAction::DropLate { late_by } => Ok(EngineTick::FrameDropped { pts, late_by }),
+            FrameSyncAction::DropLate { late_by } => {
+                // The source's very first frame can finish decoding after the
+                // clock already moved past it (large stills, slow startup, or
+                // the tiny default late threshold). Present it anyway: a
+                // single-frame source would otherwise never display anything.
+                // Skipped mid-seek, where the settle filter still controls
+                // which frames are allowed.
+                if self.awaiting_first_video_frame && settle.is_none() {
+                    self.awaiting_first_video_frame = false;
+                    self.channels
+                        .renderer_video_tx
+                        .send(frame.into())
+                        .map_err(|_| EngineError::ChannelDisconnected {
+                            channel: "engine -> renderer video channel",
+                        })?;
+                    return Ok(EngineTick::FrameQueued { pts });
+                }
+                Ok(EngineTick::FrameDropped { pts, late_by })
+            }
         }
     }
 }

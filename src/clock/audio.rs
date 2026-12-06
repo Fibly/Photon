@@ -349,6 +349,10 @@ impl AudioClockCallback {
         if let Some(pts) = last_pts {
             self.clock.update_from_audio_callback(pts);
             self.last_reported_pts = Some(pts);
+        } else if requested_frames > 0 && self.last_reported_pts.is_some() {
+            // Starved mid-stream: hold the clock instead of letting the
+            // wall-time extrapolation run video ahead of the silence.
+            self.clock.freeze();
         }
 
         Ok(AudioRenderStats {
@@ -412,6 +416,10 @@ impl AudioClockCallback {
         if let Some(pts) = last_pts {
             self.clock.update_from_audio_callback(pts);
             self.last_reported_pts = Some(pts);
+        } else if requested_frames > 0 && self.last_reported_pts.is_some() {
+            // Starved mid-stream: hold the clock instead of letting the
+            // wall-time extrapolation run video ahead of the silence.
+            self.clock.freeze();
         }
 
         AudioRenderStats {
@@ -462,6 +470,7 @@ fn pts_after_frames(start_pts: MediaTime, consumed_frames: usize, sample_rate: u
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use crate::{
         clock::{ClockConfig, MasterClock},
@@ -577,6 +586,43 @@ mod tests {
         assert_eq!(stats.rendered_frames, 0);
         assert_eq!(stats.silence_frames, 3);
         assert!(output.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn starved_callback_freezes_instead_of_wall_running() {
+        let clock = Arc::new(MasterClock::new(MediaTime::ZERO, ClockConfig::default()));
+        let (mut ingress, mut callback) = AudioClockBridge::new(
+            clock.clone(),
+            AudioClockConfig {
+                sample_rate: 48_000,
+                channels: 2,
+                queue_capacity: 4,
+            },
+        )
+        .expect("bridge should be created")
+        .split();
+
+        ingress
+            .push_interleaved_f32(MediaTime::ZERO, vec![0.5; 4 * 2])
+            .expect("chunk should be queued");
+        let mut output = vec![0.0_f32; 4 * 2];
+        callback
+            .render_interleaved(&mut output)
+            .expect("callback render should succeed");
+
+        // The ring is now empty; later callbacks must hold the clock in
+        // place instead of extrapolating on wall time.
+        std::thread::sleep(Duration::from_millis(10));
+        callback
+            .render_interleaved(&mut output)
+            .expect("starved callback should succeed");
+        let held = clock.current_pts().as_micros();
+
+        std::thread::sleep(Duration::from_millis(5));
+        callback
+            .render_interleaved(&mut output)
+            .expect("starved callback should succeed");
+        assert_eq!(clock.current_pts().as_micros(), held);
     }
 
     #[test]

@@ -315,6 +315,14 @@ struct ActiveInput {
     /// feeding those P-frames to a decoder without their reference chain
     /// wastes decode work and delays output until the next keyframe anyway.
     awaiting_keyframe: Vec<usize>,
+    /// Raw file bytes for a single-frame still image, emitted as one synthetic
+    /// packet. `image2` (chosen for e.g. `.jpg`) hands out no packet after the
+    /// probe consumed the image, and `*_pipe` demuxers expose it only once, so
+    /// the demuxer feeds the decoders the original bytes directly instead.
+    still_image_bytes: Option<Vec<u8>>,
+    /// This source is a single-frame still image. Its one packet is the whole
+    /// file, so the normal packet-size cap must not split it.
+    still_image: bool,
 }
 
 /// Upper bounds for the video-start scan so a pathological source (audio
@@ -342,13 +350,31 @@ impl ActiveInput {
             backend_error(format!("failed to open media source '{source_uri}': {err}"))
         })?;
         let selected = SelectedStreams::from_input(&input, &selection);
+        // Still images are demuxed by `image2` or a per-codec `*_pipe`
+        // demuxer. These hand out their single packet during the open/probe
+        // and do not reliably seek back to it (avformat_seek_file reports
+        // success yet the read position stays at EOF). Scanning would consume
+        // that only packet, so the source ended before any decoder saw it.
+        // There is nothing to discover anyway: a still starts at time zero.
+        let still_image = is_still_image_demuxer(&input);
+        // `image2` is the one still-image demuxer that hands out no packet at
+        // all after the probe; feed those from the raw file instead. `*_pipe`
+        // demuxers still yield their single packet normally.
+        let is_image2 = {
+            let format = input.format();
+            format.name() == "image2"
+        };
         // Only scan when a video stream is selected: the scan reads packets
         // (then rewinds), which would otherwise consume an entire
         // video-less source (SRT subtitles, WAV audio) without purpose.
-        let video_start = if selected.video.is_some() {
-            let probed = scan_video_start(&mut input, &selected);
-            if probed.is_some() {
+        let video_start = if selected.video.is_some() && !still_image {
+            let (read_packets, probed) = scan_video_start(&mut input, &selected);
+            if read_packets {
                 // The scan consumed packets; rewind to a clean read position.
+                // Rewind whenever anything was read, not only when a numeric
+                // start PTS was found: odd streams can expose the first video
+                // packet with no PTS, and skipping the rewind would consume
+                // that packet and race the source to EOF.
                 if rewind_to_start(&mut input).is_err() {
                     input = ffmpeg::format::input(&*source_uri).map_err(|err| {
                         backend_error(format!(
@@ -359,6 +385,13 @@ impl ActiveInput {
                 }
             }
             probed
+        } else if selected.video.is_some() {
+            Some(MediaTime::ZERO)
+        } else {
+            None
+        };
+        let still_image_bytes = if is_image2 && selected.video.is_some() {
+            std::fs::read(&*source_uri).ok()
         } else {
             None
         };
@@ -369,6 +402,8 @@ impl ActiveInput {
             selection,
             video_start,
             awaiting_keyframe: Vec::new(),
+            still_image_bytes,
+            still_image,
         })
     }
 
@@ -454,6 +489,24 @@ impl ActiveInput {
         max_packet_size_bytes: usize,
         seek_epoch: u64,
     ) -> Result<Option<DemuxedPacket>> {
+        // `image2` (used for most stills such as `.jpg`) exposes no packet
+        // after the probe already consumed the image. Emit the original file
+        // bytes once as a synthetic video packet so the decoder still sees it.
+        if let Some(payload) = self.still_image_bytes.take() {
+            if let Some(stream_index) = self.selected.video {
+                return Ok(Some(DemuxedPacket {
+                    base: Base::new(),
+                    source_uri: self.source_uri.clone(),
+                    stream_kind: StreamKind::Video,
+                    stream_index,
+                    pts: Some(MediaTime::ZERO),
+                    dts: Some(MediaTime::ZERO),
+                    duration: None,
+                    payload,
+                    seek_epoch,
+                }));
+            }
+        }
         loop {
             let mut packets = self.input.packets();
             let Some((stream, packet)) = packets.next() else {
@@ -487,7 +540,7 @@ impl ActiveInput {
             let payload = packet
                 .data()
                 .map(|bytes| {
-                    if bytes.len() > max_packet_size_bytes {
+                    if !self.still_image && bytes.len() > max_packet_size_bytes {
                         bytes[..max_packet_size_bytes].to_vec()
                     } else {
                         bytes.to_vec()
@@ -760,14 +813,29 @@ fn probe_media_info(
     }
 }
 
+/// Whether `input` uses a still-image demuxer (`image2` or a `*_pipe`).
+///
+/// Those demuxers emit a single packet from the already-probed read position
+/// and do not seek backward reliably, so the video-start scan must not consume
+/// it.
+fn is_still_image_demuxer(input: &ffmpeg::format::context::Input) -> bool {
+    let format = input.format();
+    let name = format.name();
+    name == "image2" || name.ends_with("_pipe")
+}
+
 /// Reads forward just far enough to find the selected video stream's first
 /// packet, and returns its PTS. Recordings frequently open with an
 /// audio-only lead-in or a late first keyframe, so the earliest decodable
 /// video frame can sit seconds past timestamp 0.
+///
+/// Also returns whether any packet at all was read, so the caller can restore
+/// the read position even when no PTS was available (still images and odd
+/// streams expose the first video packet with no timestamp).
 fn scan_video_start(
     input: &mut ffmpeg::format::context::Input,
     selected: &SelectedStreams,
-) -> Option<MediaTime> {
+) -> (bool, Option<MediaTime>) {
     let mut packets = input.packets();
     let mut scanned = 0usize;
     while scanned < VIDEO_START_MAX_PACKETS {
@@ -787,7 +855,7 @@ fn scan_video_start(
             .pts()
             .and_then(|value| timestamp_to_media_time(value, stream.time_base()));
         if stream_kind == StreamKind::Video {
-            return pts;
+            return (true, pts);
         }
         // Non-video lead-in: give up when it stretches past the bound so a
         // pathological source cannot stall the open.
@@ -795,7 +863,7 @@ fn scan_video_start(
             break;
         }
     }
-    None
+    (scanned > 0, None)
 }
 
 /// Rewinds to the first decodable sample after the video-start scan.

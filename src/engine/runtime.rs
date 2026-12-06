@@ -628,7 +628,13 @@ impl EngineRuntime {
                         thread::sleep(delay.min(engine_tick_wait));
                     }
                     EngineTick::Wait(delay) => thread::sleep(delay.min(engine_tick_wait)),
-                    EngineTick::Idle => {}
+                    EngineTick::Idle => {
+                        // Nothing is playing and no command changed state, so
+                        // there is no work to do. Sleep instead of immediately
+                        // re-ticking, otherwise the engine worker busy-spins on
+                        // the empty command channel and pegs a CPU core.
+                        thread::sleep(engine_tick_wait);
+                    }
                     EngineTick::StateChanged { to, .. } => {
                         // Any transition into Playing resets the stall timer.
                         if to == PlaybackState::Playing {

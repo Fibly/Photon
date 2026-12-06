@@ -12,7 +12,7 @@ categories = ["multimedia::multimedia", "multimedia::video"]
 
 [features]
 default = []
-ffmpeg = ["dep:ffmpeg-next"]
+ffmpeg = ["dep:ffmpeg-next", "dep:image"]
 vulkan = ["dep:ash", "dep:gpu-allocator", "dep:winit", "dep:raw-window-handle"]
 audio = ["dep:cpal", "dep:ringbuf"]
 full-stack = ["ffmpeg", "vulkan", "audio"]
@@ -25,6 +25,7 @@ uuid = { version = "1.12", features = ["v7", "serde"] }
 time = { version = "0.3", features = ["std", "formatting"] }
 
 ffmpeg-next = { version = "9.1", optional = true }
+image = { version = "0.25", optional = true, default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "tga", "ico", "pnm", "qoi"] }
 ash = { version = "0.38", default-features = false, features = ["loaded"], optional = true }
 gpu-allocator = { version = "0.27", default-features = false, features = ["vulkan"], optional = true }
 winit = { version = "0.30", optional = true }

@@ -149,6 +149,25 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
                         stream_decoders.insert(key.clone(), decoder);
                     }
                     Err(err) => {
+                        // A still image can be demuxed by FFmpeg even when the
+                        // linked build has no decoder for it (PNG needs zlib,
+                        // which minimal FFmpeg builds disable). Decode the
+                        // packet payload with the `image` crate instead of
+                        // dropping the frame.
+                        match try_decode_still_image(
+                            &packet,
+                            &frame_tx,
+                            &control_rx,
+                            &mut min_seek_epoch,
+                        )? {
+                            Some(DecodeOutcome::Continue) => continue,
+                            Some(DecodeOutcome::Flushed) => {
+                                stream_decoders.clear();
+                                continue;
+                            }
+                            Some(DecodeOutcome::Shutdown) => return Ok(()),
+                            None => {}
+                        }
                         decode_errors.report(&format!(
                             "video decoder open failed for stream {} in '{}' (retrying): {err}",
                             packet.stream_index, packet.source_uri
@@ -271,6 +290,167 @@ fn send_frame_with_control<T>(
             }
         }
     }
+}
+
+/// Decodes a still-image packet without libavcodec and sends it as a
+/// YUV420P frame.
+///
+/// Minimal or image-less FFmpeg builds can demux a still image but expose no
+/// decoder for its codec (this build disables zlib, so `CONFIG_PNG_DECODER`
+/// is 0 while `BMP`/`MJPEG`/`GIF` are present). Rather than dropping the
+/// single packet and leaving a blank player, detect a recognizable image
+/// payload and decode it with the pure-Rust `image` crate.
+///
+/// Returns `None` when the payload is not an image this crate understands, so
+/// callers can fall back to their normal error handling.
+fn try_decode_still_image(
+    packet: &DemuxedPacket,
+    frame_tx: &Sender<DecodedVideoFrame>,
+    control_rx: &Receiver<DecoderControl>,
+    min_seek_epoch: &mut u64,
+) -> Result<Option<DecodeOutcome>> {
+    if packet.payload.is_empty() {
+        return Ok(None);
+    }
+    let Ok(format) = image::guess_format(&packet.payload) else {
+        return Ok(None);
+    };
+    let Ok(decoded) = image::load_from_memory_with_format(&packet.payload, format) else {
+        return Ok(None);
+    };
+    // Decoding can take a moment for a large still; stay responsive to a
+    // flush/shutdown that arrived while it ran.
+    match poll_control(control_rx, min_seek_epoch)? {
+        ControlPoll::Empty => {}
+        ControlPoll::Outcome(outcome) => return Ok(Some(outcome)),
+    }
+
+    let rgba = decoded.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    let (y, u, v) = rgba_to_yuv420p(&rgba);
+    let chroma_width = width.div_ceil(2) as usize;
+    let frame = DecodedVideoFrame::new(
+        packet.stream_index,
+        packet.pts.unwrap_or(MediaTime::ZERO),
+        packet.duration,
+        width,
+        height,
+        VideoPixelFormat::Yuv420p,
+        // `image` decodes to RGB; the BT.601 full-range matrix below matches
+        // how the renderer inverts JPEG/PNG-style full-range content.
+        ColorSpace::Bt601,
+        ColorRange::Full,
+        ColorTransfer::Sdr,
+        (1, 1),
+        VideoPlanes::Yuv420p {
+            y: VideoPlane::from_bytes(y, width as usize),
+            u: VideoPlane::from_bytes(u, chroma_width),
+            v: VideoPlane::from_bytes(v, chroma_width),
+        },
+    );
+
+    let outcome = send_frame_with_control(
+        control_rx,
+        min_seek_epoch,
+        frame_tx,
+        frame,
+        "decoder -> engine video channel",
+    )?;
+    Ok(Some(outcome))
+}
+
+/// Converts an RGBA8 image to full-range BT.601 YUV420P planes.
+///
+/// Transparent pixels are composited over a gray checkerboard so alpha reads
+/// correctly even though the engine's video formats carry no alpha channel.
+/// The two grays come from the glass-ui palette (`--glass-bg-card` and
+/// `--glass-bg-elevated`).
+fn rgba_to_yuv420p(image: &image::RgbaImage) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    // Checker square size in image pixels. Images are scaled to fit the
+    // window, so a fixed size keeps the pattern readable at typical sizes.
+    const CHECKER_SIZE: u32 = 16;
+    const CHECKER_A: [u8; 3] = [0x2a, 0x2d, 0x2f];
+    const CHECKER_B: [u8; 3] = [0x3d, 0x41, 0x44];
+
+    let width = image.width() as usize;
+    let height = image.height() as usize;
+    let mut rgb = vec![0u8; width * height * 3];
+
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = image.get_pixel(x as u32, y as u32);
+            let alpha = pixel[3] as f32 / 255.0;
+            let checker = if ((x as u32 / CHECKER_SIZE) + (y as u32 / CHECKER_SIZE)) & 1 == 0 {
+                CHECKER_A
+            } else {
+                CHECKER_B
+            };
+            let index = (y * width + x) * 3;
+            for channel in 0..3 {
+                rgb[index + channel] =
+                    (pixel[channel] as f32 * alpha + checker[channel] as f32 * (1.0 - alpha))
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    let mut luma = vec![0u8; width * height];
+    for row in 0..height {
+        for column in 0..width {
+            let index = (row * width + column) * 3;
+            let (r, g, b) = (
+                rgb[index] as f32,
+                rgb[index + 1] as f32,
+                rgb[index + 2] as f32,
+            );
+            luma[row * width + column] =
+                (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    let chroma_width = width.div_ceil(2);
+    let chroma_height = height.div_ceil(2);
+    let mut u_plane = vec![0u8; chroma_width * chroma_height];
+    let mut v_plane = vec![0u8; chroma_width * chroma_height];
+
+    for chroma_row in 0..chroma_height {
+        for chroma_column in 0..chroma_width {
+            let mut sum = (0u32, 0u32, 0u32);
+            let mut samples = 0u32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let x = chroma_column * 2 + dx;
+                    let y = chroma_row * 2 + dy;
+                    if x < width && y < height {
+                        let index = (y * width + x) * 3;
+                        sum.0 += rgb[index] as u32;
+                        sum.1 += rgb[index + 1] as u32;
+                        sum.2 += rgb[index + 2] as u32;
+                        samples += 1;
+                    }
+                }
+            }
+            let samples = samples.max(1) as f32;
+            let (r, g, b) = (
+                sum.0 as f32 / samples,
+                sum.1 as f32 / samples,
+                sum.2 as f32 / samples,
+            );
+            let index = chroma_row * chroma_width + chroma_column;
+            u_plane[index] = (-0.169 * r - 0.331 * g + 0.5 * b + 128.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            v_plane[index] = (0.5 * r - 0.419 * g - 0.081 * b + 128.0)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    (luma, u_plane, v_plane)
 }
 
 #[derive(Debug, Clone)]
@@ -757,6 +937,14 @@ struct AudioStreamDecoderState {
     target_channels: Option<u16>,
     resampler: Option<ffmpeg::software::resampling::context::Context>,
     resampler_input: Option<ResamplerSignature>,
+    /// Timestamp of the next chunk to emit, advanced by output sample counts.
+    ///
+    /// Decoder frame timestamps only anchor the stream after a flush; pacing
+    /// the chunks by sample counts keeps the audio timeline exactly consistent
+    /// with the sample math the clock uses, so any rate error in the decoder's
+    /// own timestamps cannot accumulate into A/V drift. Reset (with the whole
+    /// decoder state) on every flush/seek.
+    pts_cursor: Option<MediaTime>,
 }
 
 /// Resampler cache key: `(source format, raw layout bits, rate, channels)`
@@ -842,6 +1030,7 @@ impl AudioStreamDecoderState {
             target_channels,
             resampler: None,
             resampler_input: None,
+            pts_cursor: None,
         })
     }
 
@@ -954,12 +1143,26 @@ impl AudioStreamDecoderState {
             )));
         }
 
-        let pts = frame
-            .timestamp()
-            .or(frame.pts())
-            .and_then(|ticks| ticks_to_media_time(ticks, self.time_base))
-            .or(packet.pts)
-            .unwrap_or(MediaTime::ZERO);
+        // The first frame after a flush anchors the stream; every later chunk
+        // is paced by output sample counts so the chunk pts sequence advances
+        // at exactly samples/seconds — the timeline the clock's own math
+        // assumes. A rate error in the decoder timestamps therefore cannot
+        // accumulate into drift; it stays a constant offset at worst.
+        let pts = match self.pts_cursor.take() {
+            Some(cursor) => cursor,
+            None => frame
+                .timestamp()
+                .or(frame.pts())
+                .and_then(|ticks| ticks_to_media_time(ticks, self.time_base))
+                .or(packet.pts)
+                .unwrap_or(MediaTime::ZERO),
+        };
+        let frame_duration_us = if sample_rate > 0 {
+            (converted.samples() as i64 * 1_000_000) / i64::from(sample_rate)
+        } else {
+            0
+        };
+        self.pts_cursor = Some(pts.saturating_add_micros(frame_duration_us));
 
         let duration = packet
             .duration

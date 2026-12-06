@@ -51,6 +51,10 @@ pub struct MasterClock {
     anchor_pts_us: AtomicI64,
     paused_pts_us: AtomicI64,
     paused: AtomicBool,
+    /// Starvation hold: while set, the clock does not extrapolate on wall
+    /// time and reads `frozen_pts_us` until audio anchors or a seek resumes.
+    frozen_pts_us: AtomicI64,
+    frozen: AtomicBool,
     playback_rate_bits: AtomicU32,
     config: ClockConfig,
 }
@@ -63,6 +67,8 @@ impl MasterClock {
             anchor_pts_us: AtomicI64::new(start_pts.as_micros()),
             paused_pts_us: AtomicI64::new(start_pts.as_micros()),
             paused: AtomicBool::new(false),
+            frozen_pts_us: AtomicI64::new(start_pts.as_micros()),
+            frozen: AtomicBool::new(false),
             playback_rate_bits: AtomicU32::new(1.0f32.to_bits()),
             config,
         }
@@ -89,9 +95,30 @@ impl MasterClock {
             return;
         }
 
+        // Audio data arrived after a starvation hold: the hold ends here.
+        self.frozen.store(false, Ordering::Release);
         self.anchor_pts_us
             .store(played_pts.as_micros(), Ordering::Release);
         self.anchor_wall_ns.store(self.now_ns(), Ordering::Release);
+    }
+
+    /// Holds the clock at its current position until the next audio anchor,
+    /// seek, or pause state change.
+    ///
+    /// Called by the audio render callback while the output is starved: the
+    /// wall-time extrapolation would otherwise keep running the clock (and
+    /// with it video presentation) ahead of the silence the audience hears,
+    /// and snap back once audio data resumes — a visible A/V desync per
+    /// underrun. Freezing instead keeps video presentation consistent with
+    /// what is audible.
+    pub fn freeze(&self) {
+        if self.paused.load(Ordering::Acquire) || self.frozen.load(Ordering::Acquire) {
+            return;
+        }
+
+        let current = self.current_pts().as_micros();
+        self.frozen_pts_us.store(current, Ordering::Release);
+        self.frozen.store(true, Ordering::Release);
     }
 
     pub fn seek(&self, target_pts: MediaTime) {
@@ -99,6 +126,7 @@ impl MasterClock {
         self.anchor_pts_us.store(micros, Ordering::Release);
         self.paused_pts_us.store(micros, Ordering::Release);
         self.anchor_wall_ns.store(self.now_ns(), Ordering::Release);
+        self.frozen.store(false, Ordering::Release);
     }
 
     pub fn pause(&self) {
@@ -109,6 +137,7 @@ impl MasterClock {
         let current = self.current_pts().as_micros();
         self.paused_pts_us.store(current, Ordering::Release);
         self.paused.store(true, Ordering::Release);
+        self.frozen.store(false, Ordering::Release);
     }
 
     pub fn resume(&self) {
@@ -120,6 +149,7 @@ impl MasterClock {
         self.anchor_pts_us.store(paused_pts_us, Ordering::Release);
         self.anchor_wall_ns.store(self.now_ns(), Ordering::Release);
         self.paused.store(false, Ordering::Release);
+        self.frozen.store(false, Ordering::Release);
     }
 
     pub fn is_paused(&self) -> bool {
@@ -129,6 +159,9 @@ impl MasterClock {
     pub fn current_pts(&self) -> MediaTime {
         if self.paused.load(Ordering::Acquire) {
             return MediaTime::from_micros(self.paused_pts_us.load(Ordering::Acquire));
+        }
+        if self.frozen.load(Ordering::Acquire) {
+            return MediaTime::from_micros(self.frozen_pts_us.load(Ordering::Acquire));
         }
 
         let anchor_pts_us = self.anchor_pts_us.load(Ordering::Acquire);
@@ -184,6 +217,17 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(10));
         assert_eq!(clock.current_pts().as_micros(), paused_pts);
+    }
+
+    #[test]
+    fn freeze_holds_current_position() {
+        let clock = MasterClock::new(MediaTime::from_millis(1_000), ClockConfig::default());
+        std::thread::sleep(Duration::from_millis(5));
+        clock.freeze();
+        let held = clock.current_pts().as_micros();
+
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(clock.current_pts().as_micros(), held);
     }
 
     #[test]
