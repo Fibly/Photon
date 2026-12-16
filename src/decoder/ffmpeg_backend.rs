@@ -868,6 +868,14 @@ impl VideoStreamDecoderState {
         &mut self,
         frame: &ffmpeg::frame::Video,
     ) -> Result<ffmpeg::frame::Video> {
+        // swscale aborts the process on pixel formats without a descriptor;
+        // report them instead of crashing the player.
+        if frame.format().descriptor().is_none() {
+            return Err(backend_error(format!(
+                "decoded frame has an invalid pixel format {:?}",
+                frame.format()
+            )));
+        }
         let required_input = (frame.format(), frame.width(), frame.height());
         let needs_recreate = self
             .scaler_input

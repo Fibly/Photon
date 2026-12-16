@@ -7,7 +7,7 @@ mod vulkan_backend;
 #[cfg(feature = "vulkan")]
 mod vulkan_present;
 
-mod convert;
+pub mod convert;
 
 use crate::{
     core::{
