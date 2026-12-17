@@ -2,6 +2,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{Duration, Instant};
 
 use cpal::OutputCallbackInfo;
 use ringbuf::{
@@ -127,14 +128,22 @@ impl AudioClockBridge {
         let rb = HeapRb::<QueuedAudioChunk>::new(config.queue_capacity);
         let (producer, consumer) = rb.split();
         let flush_generation = Arc::new(AtomicU64::new(0));
+        let applied_flush_generation = Arc::new(AtomicU64::new(0));
 
         Ok(Self {
             ingress: AudioClockIngress {
                 config,
                 producer,
                 flush_generation: flush_generation.clone(),
+                applied_flush_generation: applied_flush_generation.clone(),
             },
-            callback: AudioClockCallback::new(clock, config, consumer, flush_generation),
+            callback: AudioClockCallback::new(
+                clock,
+                config,
+                consumer,
+                flush_generation,
+                applied_flush_generation,
+            ),
         })
     }
 
@@ -147,6 +156,7 @@ pub struct AudioClockIngress {
     config: AudioClockConfig,
     producer: HeapProd<QueuedAudioChunk>,
     flush_generation: Arc<AtomicU64>,
+    applied_flush_generation: Arc<AtomicU64>,
 }
 
 impl AudioClockIngress {
@@ -190,6 +200,29 @@ impl AudioClockIngress {
         self.flush_generation.fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Bumps the flush generation and waits until the audio render callback
+    /// has applied it. Returns `false` if the callback did not run before
+    /// `timeout`.
+    ///
+    /// The callback owns the ring consumer, so the ring can only be cleared
+    /// on the next render callback. Returning from a flush before that point
+    /// lets post-flush chunks enter the ring and get wiped by the deferred
+    /// clear.
+    pub fn flush_and_wait(&self, timeout: Duration) -> bool {
+        self.flush();
+        let target = self.flush_generation.load(Ordering::Acquire);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.applied_flush_generation.load(Ordering::Acquire) >= target {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub fn queued_chunks(&self) -> usize {
         self.producer.occupied_len()
     }
@@ -214,6 +247,7 @@ pub struct AudioClockCallback {
     active_chunk: Option<ChunkCursor>,
     last_reported_pts: Option<MediaTime>,
     flush_generation: Arc<AtomicU64>,
+    applied_flush_generation: Arc<AtomicU64>,
     seen_flush_generation: u64,
     rate_frac: f64,
 }
@@ -235,6 +269,7 @@ impl AudioClockCallback {
         config: AudioClockConfig,
         consumer: HeapCons<QueuedAudioChunk>,
         flush_generation: Arc<AtomicU64>,
+        applied_flush_generation: Arc<AtomicU64>,
     ) -> Self {
         Self {
             clock,
@@ -243,6 +278,7 @@ impl AudioClockCallback {
             active_chunk: None,
             last_reported_pts: None,
             flush_generation,
+            applied_flush_generation,
             seen_flush_generation: 0,
             rate_frac: 0.0,
         }
@@ -454,6 +490,8 @@ impl AudioClockCallback {
         self.consumer.clear();
         self.last_reported_pts = None;
         self.seen_flush_generation = generation;
+        self.applied_flush_generation
+            .store(generation, Ordering::Release);
     }
 }
 
@@ -646,6 +684,55 @@ mod tests {
             .push_interleaved_f32(MediaTime::from_millis(1), vec![0.0; 2])
             .expect_err("second push should fail when queue is full");
         assert!(err.to_string().contains("queue full"));
+    }
+
+    #[test]
+    fn synchronous_flush_keeps_post_flush_chunks() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let clock = Arc::new(MasterClock::new(MediaTime::ZERO, ClockConfig::default()));
+        clock.pause();
+        let (mut ingress, mut callback) = AudioClockBridge::new(
+            clock,
+            AudioClockConfig {
+                sample_rate: 48_000,
+                channels: 2,
+                queue_capacity: 4,
+            },
+        )
+        .expect("bridge should be created")
+        .split();
+
+        ingress
+            .push_interleaved_f32(MediaTime::from_millis(2_000), vec![0.5; 8])
+            .expect("pre-flush chunk should be queued");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = stop.clone();
+        let worker = std::thread::spawn(move || {
+            let mut output = vec![0.0_f32; 8];
+            while !worker_stop.load(Ordering::Acquire) {
+                callback
+                    .render_interleaved(&mut output)
+                    .expect("callback render should succeed");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+
+        assert!(ingress.flush_and_wait(Duration::from_millis(500)));
+
+        // Audio produced after the synchronous flush must survive: the next
+        // callbacks must not wipe chunks that arrived after the flush landed.
+        ingress
+            .push_interleaved_f32(MediaTime::ZERO, vec![0.25; 8])
+            .expect("post-flush chunk should be queued");
+        std::thread::sleep(Duration::from_millis(10));
+        stop.store(true, Ordering::Release);
+        worker.join().expect("callback worker should join");
+        assert_eq!(ingress.queued_chunks(), 1);
     }
 
     #[test]

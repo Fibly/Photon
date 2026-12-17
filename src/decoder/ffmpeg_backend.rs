@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
     sync::Arc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -113,6 +114,53 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
                 // would emit pre-seek frames into the freshly flushed
                 // pipeline and drag the presentation clock back.
                 continue;
+            }
+
+            if packet.end_of_stream {
+                let keys: Vec<DecoderKey> = stream_decoders.keys().cloned().collect();
+                let mut outcome = DecodeOutcome::Continue;
+                for key in keys {
+                    let Some(stream_decoder) = stream_decoders.get_mut(&key) else {
+                        continue;
+                    };
+                    let eof_packet = DemuxedPacket {
+                        base: crate::core::Base::new(),
+                        source_uri: key.source_uri.clone(),
+                        stream_kind: StreamKind::Video,
+                        stream_index: key.stream_index,
+                        pts: None,
+                        dts: None,
+                        duration: None,
+                        payload: Vec::new(),
+                        end_of_stream: true,
+                        seek_epoch: packet.seek_epoch,
+                    };
+                    match stream_decoder.drain_after_eof(
+                        &eof_packet,
+                        &frame_tx,
+                        &control_rx,
+                        &mut min_seek_epoch,
+                        self.config.convert_to_yuv420p,
+                    ) {
+                        Ok(DecodeOutcome::Continue) => {}
+                        Ok(other) => {
+                            outcome = other;
+                            break;
+                        }
+                        Err(EngineError::ChannelDisconnected { .. }) => return Ok(()),
+                        Err(err) => {
+                            decode_errors.report(&format!(
+                                "video EOF drain for stream {} failed (continuing): {err}",
+                                key.stream_index
+                            ));
+                        }
+                    }
+                }
+                stream_decoders.clear();
+                match outcome {
+                    DecodeOutcome::Continue | DecodeOutcome::Flushed => continue,
+                    DecodeOutcome::Shutdown => return Ok(()),
+                }
             }
 
             if packet.stream_kind != StreamKind::Video {
@@ -544,6 +592,52 @@ impl AudioDecoderWorker for FfmpegAudioDecoder {
                 continue;
             }
 
+            if packet.end_of_stream {
+                let keys: Vec<DecoderKey> = stream_decoders.keys().cloned().collect();
+                let mut outcome = DecodeOutcome::Continue;
+                for key in keys {
+                    let Some(stream_decoder) = stream_decoders.get_mut(&key) else {
+                        continue;
+                    };
+                    let eof_packet = DemuxedPacket {
+                        base: crate::core::Base::new(),
+                        source_uri: key.source_uri.clone(),
+                        stream_kind: StreamKind::Audio,
+                        stream_index: key.stream_index,
+                        pts: None,
+                        dts: None,
+                        duration: None,
+                        payload: Vec::new(),
+                        end_of_stream: true,
+                        seek_epoch: packet.seek_epoch,
+                    };
+                    match stream_decoder.drain_after_eof(
+                        &eof_packet,
+                        &frame_tx,
+                        &control_rx,
+                        &mut min_seek_epoch,
+                    ) {
+                        Ok(DecodeOutcome::Continue) => {}
+                        Ok(other) => {
+                            outcome = other;
+                            break;
+                        }
+                        Err(EngineError::ChannelDisconnected { .. }) => return Ok(()),
+                        Err(err) => {
+                            decode_errors.report(&format!(
+                                "audio EOF drain for stream {} failed (continuing): {err}",
+                                key.stream_index
+                            ));
+                        }
+                    }
+                }
+                stream_decoders.clear();
+                match outcome {
+                    DecodeOutcome::Continue | DecodeOutcome::Flushed => continue,
+                    DecodeOutcome::Shutdown => return Ok(()),
+                }
+            }
+
             if packet.stream_kind != StreamKind::Audio {
                 continue;
             }
@@ -743,6 +837,7 @@ impl VideoStreamDecoderState {
                     control_rx,
                     min_seek_epoch,
                     convert_to_yuv420p,
+                    false,
                 )? {
                     DecodeOutcome::Continue => {}
                     outcome => return Ok(outcome),
@@ -756,7 +851,58 @@ impl VideoStreamDecoderState {
             }
         }
 
-        self.drain_frames(packet, frame_tx, control_rx, min_seek_epoch, convert_to_yuv420p)
+        self.drain_frames(
+            packet,
+            frame_tx,
+            control_rx,
+            min_seek_epoch,
+            convert_to_yuv420p,
+            false,
+        )
+    }
+
+    fn drain_after_eof(
+        &mut self,
+        packet: &DemuxedPacket,
+        frame_tx: &Sender<DecodedVideoFrame>,
+        control_rx: &Receiver<DecoderControl>,
+        min_seek_epoch: &mut u64,
+        convert_to_yuv420p: bool,
+    ) -> Result<DecodeOutcome> {
+        loop {
+            match self.decoder.send_eof() {
+                Ok(()) => break,
+                Err(ffmpeg::Error::Other {
+                    errno: ffmpeg::error::EAGAIN,
+                }) => match self.drain_frames(
+                    packet,
+                    frame_tx,
+                    control_rx,
+                    min_seek_epoch,
+                    convert_to_yuv420p,
+                    false,
+                )? {
+                    DecodeOutcome::Continue => thread::sleep(Duration::from_millis(1)),
+                    outcome => return Ok(outcome),
+                },
+                Err(ffmpeg::Error::Eof) => return Ok(DecodeOutcome::Continue),
+                Err(err) => {
+                    return Err(backend_error(format!(
+                        "sending EOF failed for stream {}: {err}",
+                        packet.stream_index
+                    )));
+                }
+            }
+        }
+
+        self.drain_frames(
+            packet,
+            frame_tx,
+            control_rx,
+            min_seek_epoch,
+            convert_to_yuv420p,
+            true,
+        )
     }
 
     fn drain_frames(
@@ -766,6 +912,7 @@ impl VideoStreamDecoderState {
         control_rx: &Receiver<DecoderControl>,
         min_seek_epoch: &mut u64,
         convert_to_yuv420p: bool,
+        wait_for_eof: bool,
     ) -> Result<DecodeOutcome> {
         let mut decoded = ffmpeg::frame::Video::empty();
         loop {
@@ -793,8 +940,14 @@ impl VideoStreamDecoderState {
                 }
                 Err(ffmpeg::Error::Other {
                     errno: ffmpeg::error::EAGAIN,
-                })
-                | Err(ffmpeg::Error::Eof) => return Ok(DecodeOutcome::Continue),
+                }) => {
+                    if wait_for_eof {
+                        thread::sleep(Duration::from_millis(1));
+                    } else {
+                        return Ok(DecodeOutcome::Continue);
+                    }
+                }
+                Err(ffmpeg::Error::Eof) => return Ok(DecodeOutcome::Continue),
                 Err(err) => {
                     return Err(backend_error(format!(
                         "receive_frame failed for stream {}: {err}",
@@ -1060,7 +1213,7 @@ impl AudioStreamDecoderState {
                 Ok(()) => break,
                 Err(ffmpeg::Error::Other {
                     errno: ffmpeg::error::EAGAIN,
-                }) => match self.drain_frames(packet, frame_tx, control_rx, min_seek_epoch)? {
+                }) => match self.drain_frames(packet, frame_tx, control_rx, min_seek_epoch, false)? {
                     DecodeOutcome::Continue => {}
                     outcome => return Ok(outcome),
                 },
@@ -1073,7 +1226,42 @@ impl AudioStreamDecoderState {
             }
         }
 
-        self.drain_frames(packet, frame_tx, control_rx, min_seek_epoch)
+        self.drain_frames(packet, frame_tx, control_rx, min_seek_epoch, false)
+    }
+
+    fn drain_after_eof(
+        &mut self,
+        packet: &DemuxedPacket,
+        frame_tx: &Sender<DecodedAudioFrame>,
+        control_rx: &Receiver<DecoderControl>,
+        min_seek_epoch: &mut u64,
+    ) -> Result<DecodeOutcome> {
+        loop {
+            match self.decoder.send_eof() {
+                Ok(()) => break,
+                Err(ffmpeg::Error::Other {
+                    errno: ffmpeg::error::EAGAIN,
+                }) => match self.drain_frames(
+                    packet,
+                    frame_tx,
+                    control_rx,
+                    min_seek_epoch,
+                    false,
+                )? {
+                    DecodeOutcome::Continue => thread::sleep(Duration::from_millis(1)),
+                    outcome => return Ok(outcome),
+                },
+                Err(ffmpeg::Error::Eof) => return Ok(DecodeOutcome::Continue),
+                Err(err) => {
+                    return Err(audio_backend_error(format!(
+                        "audio sending EOF failed for stream {}: {err}",
+                        packet.stream_index
+                    )));
+                }
+            }
+        }
+
+        self.drain_frames(packet, frame_tx, control_rx, min_seek_epoch, true)
     }
 
     fn drain_frames(
@@ -1082,6 +1270,7 @@ impl AudioStreamDecoderState {
         frame_tx: &Sender<DecodedAudioFrame>,
         control_rx: &Receiver<DecoderControl>,
         min_seek_epoch: &mut u64,
+        wait_for_eof: bool,
     ) -> Result<DecodeOutcome> {
         let mut decoded = ffmpeg::frame::Audio::empty();
         loop {
@@ -1117,8 +1306,14 @@ impl AudioStreamDecoderState {
                 }
                 Err(ffmpeg::Error::Other {
                     errno: ffmpeg::error::EAGAIN,
-                })
-                | Err(ffmpeg::Error::Eof) => return Ok(DecodeOutcome::Continue),
+                }) => {
+                    if wait_for_eof {
+                        thread::sleep(Duration::from_millis(1));
+                    } else {
+                        return Ok(DecodeOutcome::Continue);
+                    }
+                }
+                Err(ffmpeg::Error::Eof) => return Ok(DecodeOutcome::Continue),
                 Err(err) => {
                     return Err(audio_backend_error(format!(
                         "audio receive_frame failed for stream {}: {err}",

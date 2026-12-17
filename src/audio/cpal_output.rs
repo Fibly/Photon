@@ -143,6 +143,11 @@ impl Default for CpalAudioOutputConfig {
     }
 }
 
+/// How long a flush waits for the render callback to apply it. The engine's
+/// own flush reply timeout is 5s, so a wedged callback is reported before the
+/// outer command times out.
+const FLUSH_APPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
 enum OutputCommand {
     Push {
         chunk: QueuedAudioChunk,
@@ -398,8 +403,16 @@ fn run_cpal_audio_output_worker(
                 let _ = reply.send(ingress.push_chunk(chunk));
             }
             Ok(OutputCommand::Flush { reply }) => {
-                ingress.flush();
-                let _ = reply.send(Ok(()));
+                let result = if ingress.flush_and_wait(FLUSH_APPLY_TIMEOUT) {
+                    Ok(())
+                } else {
+                    Err(EngineError::Backend {
+                        component: "cpal-audio-output",
+                        message: "timed out waiting for the audio callback to apply flush"
+                            .to_string(),
+                    })
+                };
+                let _ = reply.send(result);
             }
             Ok(OutputCommand::Shutdown { reply }) => {
                 ingress.flush();

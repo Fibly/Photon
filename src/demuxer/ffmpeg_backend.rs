@@ -141,7 +141,73 @@ impl DemuxerWorker for FfmpegDemuxer {
                     // demuxer would spin None -> Ended forever).
                     seek_target = None;
                     playing = false;
-                    event_sink.send(PlaybackEvent::Ended);
+
+                    // Tell the decoders to flush their buffered tail in
+                    // stream order. FFmpeg's frame-threaded decoders hold the
+                    // last frames (often ~0.5s) internally until they see
+                    // AVERROR_EOF; dropping straight to `Ended` leaves the
+                    // final frame stuck behind the decoder.
+                    let mut pending = Some(DemuxedPacket {
+                        base: Base::new(),
+                        source_uri: active.source_uri.clone(),
+                        stream_kind: StreamKind::Video,
+                        stream_index: 0,
+                        pts: None,
+                        dts: None,
+                        duration: None,
+                        payload: Vec::new(),
+                        end_of_stream: true,
+                        seek_epoch,
+                    });
+                    let mut send_ended = true;
+                    while let Some(packet) = pending.take() {
+                        match packet_tx.send_timeout(packet, Duration::from_millis(10)) {
+                            Ok(()) => break,
+                            Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => {
+                                pending = Some(returned);
+                                match control_rx.try_recv() {
+                                    Ok(control) => {
+                                        let abort_marker = matches!(
+                                            &control,
+                                            DemuxControl::Load { .. }
+                                                | DemuxControl::Seek { .. }
+                                                | DemuxControl::Stop
+                                        );
+                                        if apply_control(
+                                            control,
+                                            &mut active_input,
+                                            &mut playing,
+                                            &mut seek_target,
+                                            &mut seek_epoch,
+                                            &mut hold_packets,
+                                            &event_sink,
+                                            &self.config.parameters_slot,
+                                        )? {
+                                            return Ok(());
+                                        }
+                                        if abort_marker {
+                                            send_ended = false;
+                                            pending = None;
+                                        }
+                                    }
+                                    Err(TryRecvError::Empty) => {}
+                                    Err(TryRecvError::Disconnected) => {
+                                        return Err(EngineError::ChannelDisconnected {
+                                            channel: "demux control channel",
+                                        });
+                                    }
+                                }
+                            }
+                            Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                                return Err(EngineError::ChannelDisconnected {
+                                    channel: "demux -> dispatch packet channel",
+                                });
+                            }
+                        }
+                    }
+                    if send_ended {
+                        event_sink.send(PlaybackEvent::Ended);
+                    }
                     continue;
                 }
                 Err(read_err) => {
@@ -503,6 +569,7 @@ impl ActiveInput {
                     dts: Some(MediaTime::ZERO),
                     duration: None,
                     payload,
+                    end_of_stream: false,
                     seek_epoch,
                 }));
             }
@@ -566,6 +633,7 @@ impl ActiveInput {
                 dts,
                 duration,
                 payload,
+                end_of_stream: false,
                 seek_epoch,
             }));
         }

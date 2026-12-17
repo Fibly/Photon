@@ -1285,15 +1285,25 @@ impl EngineControl {
         // unclamped target used to leave the engine dropping every frame as
         // "not near the seek target" for the full settle window.
         let mut target = target;
+        let loaded_uri = self
+            .loaded_source
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|source| source.uri.clone()));
         if let Some(info) = self.media_info() {
-            if let Some(start) = info.start_time() {
-                target = target.max(start);
-            }
-            if let Some(video_start) = info.video_start() {
-                target = target.max(video_start);
-            }
-            if let Some(duration) = info.duration().filter(|d| d.as_micros() > 0) {
-                target = target.min(duration);
+            // While a new source is still being probed, `media_info` still
+            // describes the previous source; its start time and duration
+            // must not clamp the new source's seek target.
+            if loaded_uri.as_deref() == Some(info.source_uri.as_str()) {
+                if let Some(start) = info.start_time() {
+                    target = target.max(start);
+                }
+                if let Some(video_start) = info.video_start() {
+                    target = target.max(video_start);
+                }
+                if let Some(duration) = info.duration().filter(|d| d.as_micros() > 0) {
+                    target = target.min(duration);
+                }
             }
         }
 
@@ -1860,6 +1870,24 @@ fn run_demux_dispatch_loop(
                         }
                     };
 
+                    // EOF is broadcast to every decoder pipe so each one can
+                    // flush its delayed tail in order. The marker still sits
+                    // behind all real packets in the shared demux channel.
+                    if packet.end_of_stream {
+                        for packet_tx in [&video_packet_tx, &audio_packet_tx, &subtitle_packet_tx] {
+                            if forward_dispatch_packet(
+                                packet_tx,
+                                packet.clone(),
+                                &mut current_source,
+                                &packet_rx,
+                                &control_rx,
+                            )? {
+                                return Ok(());
+                            }
+                        }
+                        continue;
+                    }
+
                     source_throughput
                         .record(start.elapsed().as_secs_f64(), packet.payload.len());
 
@@ -2027,6 +2055,7 @@ mod tests {
                                 dts: Some(MediaTime::from_millis(111)),
                                 duration: Some(Duration::from_millis(33)),
                                 payload: vec![0_u8; 64],
+                                end_of_stream: false,
                                 seek_epoch: 0,
                             };
                             packet_tx.send(stale_video_packet).map_err(|_| {
@@ -2051,6 +2080,7 @@ mod tests {
                             dts: Some(base_pts),
                             duration: Some(Duration::from_millis(33)),
                             payload: vec![0_u8; 64],
+                            end_of_stream: false,
                             seek_epoch: 0,
                         };
                         packet_tx.send(video_packet).map_err(|_| {
@@ -2068,6 +2098,7 @@ mod tests {
                             dts: Some(base_pts),
                             duration: Some(Duration::from_millis(10)),
                             payload: vec![0_u8; 64],
+                            end_of_stream: false,
                             seek_epoch: 0,
                         };
                         packet_tx.send(audio_packet).map_err(|_| {
@@ -2662,6 +2693,7 @@ mod tests {
                                         dts: Some(MediaTime::from_millis(index * 33)),
                                         duration: Some(Duration::from_millis(33)),
                                         payload: vec![0_u8; 8],
+                                        end_of_stream: false,
                                         seek_epoch: 0,
                                     })
                                     .map_err(|_| EngineError::ChannelDisconnected {
@@ -2977,6 +3009,7 @@ mod tests {
                             dts: Some(MediaTime::ZERO),
                             duration: Some(Duration::from_millis(33)),
                             payload: vec![0_u8; 64],
+                            end_of_stream: false,
                             seek_epoch: 0,
                         };
                         packet_tx.send(video_packet).map_err(|_| {
@@ -2993,6 +3026,7 @@ mod tests {
                             dts: Some(MediaTime::ZERO),
                             duration: Some(Duration::from_millis(10)),
                             payload: vec![0_u8; 64],
+                            end_of_stream: false,
                             seek_epoch: 0,
                         };
                         packet_tx.send(audio_packet).map_err(|_| {

@@ -73,6 +73,11 @@ pub struct DemuxedPacket {
     pub dts: Option<crate::core::MediaTime>,
     pub duration: Option<Duration>,
     pub payload: Vec<u8>,
+    /// Orderly end-of-stream marker emitted by the demuxer after the last
+    /// packet of a source. It travels through the same packet channel as
+    /// media packets so decoders only flush their buffered final frames once
+    /// every real packet ahead of them has been decoded.
+    pub end_of_stream: bool,
     /// Seek generation this packet belongs to. Packets read before the
     /// demuxer applied a seek carry a lower epoch than the seek's, letting
     /// downstream stages drop stale in-flight packets instead of decoding
