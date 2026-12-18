@@ -4,6 +4,8 @@
 //! offscreen path for embedding video into other renderers (wgpu, egui, SDL),
 //! and the Vulkan presenter uses the same code for its swapchain uploads.
 
+mod sdr;
+
 use crate::{
     core::{ColorRange, ColorSpace, ColorTransfer, DEFAULT_HDR_SOURCE_PEAK_NITS},
     decoder::{VideoPlane, VideoPlanes},
@@ -155,6 +157,36 @@ impl RgbaConverter {
 
         validate_plane_layout(frame.width, frame.height, &frame.planes)?;
 
+        if self.buffer.is_empty() {
+            // convert_owned handed the last allocation to the caller.
+            self.buffer.resize(
+                self.config.width as usize * self.config.height as usize * 4,
+                0,
+            );
+        }
+        if self.config.scaling == ScalingMode::Bilinear
+            && self.config.channel_order == ChannelOrder::Rgba
+            && sdr::convert(
+                frame,
+                self.config.width,
+                self.config.height,
+                &mut self.buffer,
+            )
+            .is_some()
+        {
+            return Ok(&self.buffer);
+        }
+        self.convert_scaled(frame)
+    }
+
+    /// Transfer the pixels to a consumer that needs to retain the frame after
+    /// the next call, without copying the entire converted image.
+    pub fn convert_owned(&mut self, frame: &RenderFrame) -> Result<Vec<u8>> {
+        self.convert(frame)?;
+        Ok(std::mem::take(&mut self.buffer))
+    }
+
+    fn convert_scaled(&mut self, frame: &RenderFrame) -> Result<&[u8]> {
         let display_width = display_width_of(frame);
         let rebuild_scaler = match self.scaler.as_ref() {
             Some(scaler) => {
@@ -1107,6 +1139,19 @@ fn srgb_encode(linear: f64) -> u8 {
     (encoded * 255.0 + 0.5) as u8
 }
 
+fn coefficients(color_space: ColorSpace, color_range: ColorRange) -> (i32, i32, i32, i32) {
+    match (color_space, color_range) {
+        (ColorSpace::Bt601, crate::core::ColorRange::Limited) => (104_586, 25_680, 53_279, 132_201),
+        (ColorSpace::Bt601, crate::core::ColorRange::Full) => (91_881, 22_554, 46_802, 116_130),
+        (ColorSpace::Bt709, crate::core::ColorRange::Limited) => (117_489, 13_975, 34_925, 138_439),
+        (ColorSpace::Bt709, crate::core::ColorRange::Full) => (103_188, 12_274, 30_680, 121_617),
+        (ColorSpace::Bt2020, crate::core::ColorRange::Limited) => {
+            (110_014, 12_277, 42_626, 140_363)
+        }
+        (ColorSpace::Bt2020, crate::core::ColorRange::Full) => (96_650, 10_784, 37_444, 123_282),
+    }
+}
+
 #[inline]
 fn yuv_to_rgb(
     y: u8,
@@ -1123,17 +1168,7 @@ fn yuv_to_rgb(
     let chroma_u = i32::from(u) - 128;
     let chroma_v = i32::from(v) - 128;
 
-    let (rv, gu, gv, bu) = match (color_space, color_range) {
-        (ColorSpace::Bt601, crate::core::ColorRange::Limited) => (104_586, 25_680, 53_279, 132_201),
-        (ColorSpace::Bt601, crate::core::ColorRange::Full) => (91_881, 22_554, 46_802, 116_130),
-        (ColorSpace::Bt709, crate::core::ColorRange::Limited) => (117_489, 13_975, 34_925, 138_439),
-        (ColorSpace::Bt709, crate::core::ColorRange::Full) => (103_188, 12_274, 30_680, 121_617),
-        (ColorSpace::Bt2020, crate::core::ColorRange::Limited) => {
-            (110_014, 12_277, 42_626, 140_363)
-        }
-        (ColorSpace::Bt2020, crate::core::ColorRange::Full) => (96_650, 10_784, 37_444, 123_282),
-    };
-
+    let (rv, gu, gv, bu) = coefficients(color_space, color_range);
     let red = luma + rv * chroma_v;
     let green = luma - gu * chroma_u - gv * chroma_v;
     let blue = luma + bu * chroma_u;

@@ -19,6 +19,7 @@ http-cache = ["ffmpeg", "dep:ureq", "dep:sha2"]
 full-stack = ["ffmpeg", "vulkan", "audio", "http-cache"]
 
 [dependencies]
+rayon = "1.11"
 anyhow = "1.0"
 thiserror = "2.0"
 crossbeam-channel = "0.5"
