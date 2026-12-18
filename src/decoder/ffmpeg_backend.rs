@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, TrySendError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError};
 use ffmpeg_next as ffmpeg;
 
 use crate::{
@@ -25,8 +25,41 @@ use super::{
     SubtitleDecoderWorker, VideoDecoderWorker, VideoPlane, VideoPlanes,
 };
 
+/// A packet-only timeout delays every synchronous flush while a seek holds
+/// the demuxer. Prefer controls when both channels are ready so the decoder
+/// sees the new epoch before processing any queued packets.
+fn next_packet<D>(
+    control: &Receiver<DecoderControl>,
+    packets: &Receiver<DemuxedPacket>,
+    decoders: &mut HashMap<DecoderKey, D>,
+    options: &mut Arc<SourceOptions>,
+    min_epoch: &mut u64,
+    channel: &'static str,
+) -> Result<Option<DemuxedPacket>> {
+    loop {
+        let command = crossbeam_channel::select_biased! {
+            recv(control) -> command => command,
+            recv(packets) -> packet => return Ok(packet.ok()),
+        };
+        match command.map_err(|_| EngineError::ChannelDisconnected { channel })? {
+            DecoderControl::SetSource { options: new_options, .. } => {
+                *options = new_options;
+                decoders.clear();
+            }
+            DecoderControl::SetSeekEpoch { epoch } => *min_epoch = epoch,
+            DecoderControl::Flush => decoders.clear(),
+            DecoderControl::FlushAndSync { reply_tx } => {
+                decoders.clear();
+                let _ = reply_tx.send(Ok(()));
+            }
+            DecoderControl::Shutdown => return Ok(None),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FfmpegVideoDecoderConfig {
+    /// Retained for compatibility. Idle workers now wait on both channels.
     pub idle_wait: Duration,
     pub convert_to_yuv420p: bool,
     /// When set, decoder contexts are built from demuxer-published stream
@@ -84,38 +117,15 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
         let decode_errors = crate::error::ErrorLogger::default();
 
         loop {
-            match control_rx.try_recv() {
-                Ok(DecoderControl::SetSource { options, .. }) => {
-                    current_options = options;
-                    stream_decoders.clear();
-                    continue;
-                }
-                Ok(DecoderControl::Flush) => {
-                    stream_decoders.clear();
-                    continue;
-                }
-                Ok(DecoderControl::SetSeekEpoch { epoch }) => {
-                    min_seek_epoch = epoch;
-                    continue;
-                }
-                Ok(DecoderControl::FlushAndSync { reply_tx }) => {
-                    stream_decoders.clear();
-                    let _ = reply_tx.send(Ok(()));
-                    continue;
-                }
-                Ok(DecoderControl::Shutdown) => return Ok(()),
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    return Err(EngineError::ChannelDisconnected {
-                        channel: "decoder control channel",
-                    });
-                }
-            }
-
-            let packet = match packet_rx.recv_timeout(self.config.idle_wait) {
-                Ok(packet) => packet,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            let Some(packet) = next_packet(
+                &control_rx,
+                &packet_rx,
+                &mut stream_decoders,
+                &mut current_options,
+                &mut min_seek_epoch,
+                "decoder control channel",
+            )? else {
+                return Ok(());
             };
 
             if packet.seek_epoch < min_seek_epoch {
@@ -513,6 +523,7 @@ fn rgba_to_yuv420p(image: &image::RgbaImage) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
 
 #[derive(Debug, Clone)]
 pub struct FfmpegAudioDecoderConfig {
+    /// Retained for compatibility. Idle workers now wait on both channels.
     pub idle_wait: Duration,
     /// Sample rate to resample decoded audio to. `None` keeps the source rate.
     /// Should match the output device so the sink never rejects chunks.
@@ -570,38 +581,15 @@ impl AudioDecoderWorker for FfmpegAudioDecoder {
         let decode_errors = crate::error::ErrorLogger::default();
 
         loop {
-            match control_rx.try_recv() {
-                Ok(DecoderControl::SetSource { options, .. }) => {
-                    current_options = options;
-                    stream_decoders.clear();
-                    continue;
-                }
-                Ok(DecoderControl::Flush) => {
-                    stream_decoders.clear();
-                    continue;
-                }
-                Ok(DecoderControl::SetSeekEpoch { epoch }) => {
-                    min_seek_epoch = epoch;
-                    continue;
-                }
-                Ok(DecoderControl::FlushAndSync { reply_tx }) => {
-                    stream_decoders.clear();
-                    let _ = reply_tx.send(Ok(()));
-                    continue;
-                }
-                Ok(DecoderControl::Shutdown) => return Ok(()),
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    return Err(EngineError::ChannelDisconnected {
-                        channel: "audio decoder control channel",
-                    });
-                }
-            }
-
-            let packet = match packet_rx.recv_timeout(self.config.idle_wait) {
-                Ok(packet) => packet,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            let Some(packet) = next_packet(
+                &control_rx,
+                &packet_rx,
+                &mut stream_decoders,
+                &mut current_options,
+                &mut min_seek_epoch,
+                "audio decoder control channel",
+            )? else {
+                return Ok(());
             };
 
             if packet.seek_epoch < min_seek_epoch {
@@ -1846,38 +1834,15 @@ impl SubtitleDecoderWorker for FfmpegSubtitleDecoder {
         let decode_errors = crate::error::ErrorLogger::default();
 
         loop {
-            match control_rx.try_recv() {
-                Ok(DecoderControl::SetSource { options, .. }) => {
-                    current_options = options;
-                    stream_decoders.clear();
-                    continue;
-                }
-                Ok(DecoderControl::Flush) => {
-                    stream_decoders.clear();
-                    continue;
-                }
-                Ok(DecoderControl::SetSeekEpoch { epoch }) => {
-                    min_seek_epoch = epoch;
-                    continue;
-                }
-                Ok(DecoderControl::FlushAndSync { reply_tx }) => {
-                    stream_decoders.clear();
-                    let _ = reply_tx.send(Ok(()));
-                    continue;
-                }
-                Ok(DecoderControl::Shutdown) => return Ok(()),
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    return Err(EngineError::ChannelDisconnected {
-                        channel: "subtitle decoder control channel",
-                    });
-                }
-            }
-
-            let packet = match packet_rx.recv_timeout(Duration::from_millis(4)) {
-                Ok(packet) => packet,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            let Some(packet) = next_packet(
+                &control_rx,
+                &packet_rx,
+                &mut stream_decoders,
+                &mut current_options,
+                &mut min_seek_epoch,
+                "subtitle decoder control channel",
+            )? else {
+                return Ok(());
             };
 
             if packet.seek_epoch < min_seek_epoch {
@@ -2335,6 +2300,37 @@ fn merge_bitmaps(mut bitmaps: Vec<SubtitleBitmap>) -> Option<SubtitleBitmap> {
         x: origin_x,
         y: origin_y,
     })
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+    use crossbeam_channel::bounded;
+
+    #[test]
+    fn control_wakes_an_idle_decoder_without_packets() {
+        let (tx, rx) = bounded(3);
+        let (_keep_open, packets) = bounded(1);
+        let (reply_tx, reply_rx) = bounded(1);
+        let worker = thread::spawn(move || {
+            let mut epoch = 0;
+            let result = next_packet(
+                &rx,
+                &packets,
+                &mut HashMap::<DecoderKey, ()>::new(),
+                &mut Arc::new(SourceOptions::default()),
+                &mut epoch,
+                "test decoder",
+            );
+            assert!(result.unwrap().is_none());
+            assert_eq!(epoch, 42);
+        });
+        tx.send(DecoderControl::SetSeekEpoch { epoch: 42 }).unwrap();
+        tx.send(DecoderControl::FlushAndSync { reply_tx }).unwrap();
+        reply_rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        tx.send(DecoderControl::Shutdown).unwrap();
+        worker.join().unwrap();
+    }
 }
 
 #[cfg(test)]

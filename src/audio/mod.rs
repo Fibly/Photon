@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 
 use crate::{
     decoder::DecodedAudioFrame,
@@ -96,77 +96,54 @@ pub fn run_audio_sink_loop(
     mut sink: Box<dyn AudioFrameSink>,
     frame_rx: Receiver<DecodedAudioFrame>,
     control_rx: Receiver<AudioSinkControl>,
-    idle_wait: Duration,
+    _idle_wait: Duration,
 ) -> Result<()> {
+    // A paused player may leave the ring full. Keep one frame in hand
+    // and let controls interrupt the retry delay, even during a seek.
+    let mut pending: Option<DecodedAudioFrame> = None;
+    let disconnected = || EngineError::ChannelDisconnected {
+        channel: "audio sink control channel",
+    };
     loop {
-        match control_rx.try_recv() {
-            Ok(AudioSinkControl::Flush) => {
+        let command = if pending.is_some() {
+            match control_rx.recv_timeout(Duration::from_millis(2)) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return Err(disconnected()),
+            }
+        } else {
+            crossbeam_channel::select_biased! {
+                recv(control_rx) -> message => Some(message.map_err(|_| disconnected())?),
+                recv(frame_rx) -> frame => {
+                    let Ok(frame) = frame else { return Ok(()) };
+                    pending = Some(frame);
+                    None
+                },
+            }
+        };
+        match command {
+            Some(AudioSinkControl::Flush) => {
+                pending = None;
                 drain_audio_frames(&frame_rx);
                 sink.flush()?;
-                continue;
             }
-            Ok(AudioSinkControl::FlushAndSync { reply_tx }) => {
+            Some(AudioSinkControl::FlushAndSync { reply_tx }) => {
+                pending = None;
                 drain_audio_frames(&frame_rx);
                 let _ = reply_tx.send(sink.flush());
-                continue;
             }
-            Ok(AudioSinkControl::SetVolume { volume }) => {
-                sink.set_volume(volume);
-                continue;
-            }
-            Ok(AudioSinkControl::SetMuted { muted }) => {
-                sink.set_muted(muted);
-                continue;
-            }
-            Ok(AudioSinkControl::Shutdown) => return Ok(()),
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                return Err(EngineError::ChannelDisconnected {
-                    channel: "audio sink control channel",
-                });
-            }
-        }
-
-        match frame_rx.recv_timeout(idle_wait) {
-            Ok(frame) => {
-                // Retry while the ring is full instead of parking inside the
-                // sink: a full audio ring (e.g. paused playback stops the
-                // callback from draining it) must not hide a pending flush
-                // from `EngineRuntime::seek`, which blocks on its reply.
-                loop {
+            Some(AudioSinkControl::SetVolume { volume }) => sink.set_volume(volume),
+            Some(AudioSinkControl::SetMuted { muted }) => sink.set_muted(muted),
+            Some(AudioSinkControl::Shutdown) => return Ok(()),
+            None => {
+                if let Some(frame) = &pending {
                     match sink.try_push_audio_frame(frame.clone()) {
-                        Ok(()) => break,
+                        Ok(()) => pending = None,
                         Err(EngineError::QueueFull { .. }) => {}
-                        Err(err) => return Err(err),
+                        Err(error) => return Err(error),
                     }
-
-                    match control_rx.try_recv() {
-                        Ok(AudioSinkControl::Flush) => {
-                            drain_audio_frames(&frame_rx);
-                            sink.flush()?;
-                            break;
-                        }
-                        Ok(AudioSinkControl::FlushAndSync { reply_tx }) => {
-                            drain_audio_frames(&frame_rx);
-                            let _ = reply_tx.send(sink.flush());
-                            break;
-                        }
-                        Ok(AudioSinkControl::SetVolume { volume }) => sink.set_volume(volume),
-                        Ok(AudioSinkControl::SetMuted { muted }) => sink.set_muted(muted),
-                        Ok(AudioSinkControl::Shutdown) => return Ok(()),
-                        Err(TryRecvError::Empty) => {}
-                        Err(TryRecvError::Disconnected) => {
-                            return Err(EngineError::ChannelDisconnected {
-                                channel: "audio sink control channel",
-                            });
-                        }
-                    }
-
-                    std::thread::sleep(Duration::from_millis(2));
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
     }
 }
