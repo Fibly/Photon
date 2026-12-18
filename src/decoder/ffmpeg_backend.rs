@@ -15,7 +15,7 @@ use crate::{
         ColorRange, ColorSpace, ColorTransfer, HdrMetadata, MediaTime, StreamKind,
         VideoPixelFormat,
     },
-    demuxer::DemuxedPacket,
+    demuxer::{DemuxedPacket, SourceOptions},
     error::{EngineError, Result},
     events::{SubtitleBitmap, SubtitleCue},
 };
@@ -73,6 +73,10 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
 
         let mut stream_decoders: HashMap<DecoderKey, VideoStreamDecoderState> = HashMap::new();
         let mut min_seek_epoch: u64 = 0;
+        // Transport options of the source the most recent `SetSource`
+        // referred to; used by fallback opens (no published codec
+        // parameters) so remote sources keep their auth headers/timeouts.
+        let mut current_options: Arc<SourceOptions> = Arc::new(SourceOptions::default());
         // Streams whose decoder context failed to open, with a retry
         // cooldown so a persistently broken stream does not turn into an
         // open attempt per packet.
@@ -81,7 +85,12 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
 
         loop {
             match control_rx.try_recv() {
-                Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => {
+                Ok(DecoderControl::SetSource { options, .. }) => {
+                    current_options = options;
+                    stream_decoders.clear();
+                    continue;
+                }
+                Ok(DecoderControl::Flush) => {
                     stream_decoders.clear();
                     continue;
                 }
@@ -191,6 +200,7 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
                     packet.source_uri.clone(),
                     packet.stream_index,
                     parameters,
+                    current_options.as_ref(),
                 ) {
                     Ok(decoder) => {
                         open_backoff.remove(&key);
@@ -555,12 +565,18 @@ impl AudioDecoderWorker for FfmpegAudioDecoder {
 
         let mut stream_decoders: HashMap<DecoderKey, AudioStreamDecoderState> = HashMap::new();
         let mut min_seek_epoch: u64 = 0;
+        let mut current_options: Arc<SourceOptions> = Arc::new(SourceOptions::default());
         let mut open_backoff: HashMap<DecoderKey, Instant> = HashMap::new();
         let decode_errors = crate::error::ErrorLogger::default();
 
         loop {
             match control_rx.try_recv() {
-                Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => {
+                Ok(DecoderControl::SetSource { options, .. }) => {
+                    current_options = options;
+                    stream_decoders.clear();
+                    continue;
+                }
+                Ok(DecoderControl::Flush) => {
                     stream_decoders.clear();
                     continue;
                 }
@@ -665,6 +681,7 @@ impl AudioDecoderWorker for FfmpegAudioDecoder {
                     parameters,
                     self.config.target_sample_rate,
                     self.config.target_channels,
+                    current_options.as_ref(),
                 ) {
                     Ok(decoder) => {
                         open_backoff.remove(&key);
@@ -732,6 +749,7 @@ impl VideoStreamDecoderState {
         source_uri: Arc<str>,
         stream_index: usize,
         parameters: Option<StreamParameters>,
+        options: &SourceOptions,
     ) -> Result<Self> {
         let (time_base, context) = match parameters {
             Some(parameters) => {
@@ -753,7 +771,7 @@ impl VideoStreamDecoderState {
                 (time_base, context)
             }
             None => {
-                let input = ffmpeg::format::input(&*source_uri).map_err(|err| {
+                let input = open_source_for_decoder(&source_uri, options, |err| {
                     backend_error(format!(
                         "failed to open source '{}' for decoder stream {stream_index}: {err}",
                         source_uri
@@ -1122,6 +1140,7 @@ impl AudioStreamDecoderState {
         parameters: Option<StreamParameters>,
         target_sample_rate: Option<u32>,
         target_channels: Option<u16>,
+        options: &SourceOptions,
     ) -> Result<Self> {
         let (time_base, context) = match parameters {
             Some(parameters) => {
@@ -1143,7 +1162,7 @@ impl AudioStreamDecoderState {
                 (time_base, context)
             }
             None => {
-                let input = ffmpeg::format::input(&*source_uri).map_err(|err| {
+                let input = open_source_for_decoder(&source_uri, options, |err| {
                     audio_backend_error(format!(
                         "failed to open source '{}' for decoder stream {stream_index}: {err}",
                         source_uri
@@ -1752,6 +1771,22 @@ fn backend_error(message: String) -> EngineError {
     }
 }
 
+/// Opens a source for a decoder's fallback path (no published codec
+/// parameters). Remote sources get the same protocol options (auth headers,
+/// user agent, timeouts, reconnect) the demuxer uses, so remote streams do
+/// not silently fail their decoder context opens.
+fn open_source_for_decoder(
+    source_uri: &str,
+    options: &SourceOptions,
+    map_error: impl FnOnce(ffmpeg::Error) -> EngineError,
+) -> Result<ffmpeg::format::context::Input> {
+    if !crate::demuxer::is_remote_uri(source_uri) {
+        return ffmpeg::format::input(source_uri).map_err(map_error);
+    }
+    let dictionary = crate::demuxer::build_protocol_dictionary(source_uri, options);
+    ffmpeg::format::input_with_dictionary(source_uri, dictionary).map_err(map_error)
+}
+
 fn audio_backend_error(message: String) -> EngineError {
     EngineError::Backend {
         component: "ffmpeg-audio-decoder",
@@ -1806,12 +1841,18 @@ impl SubtitleDecoderWorker for FfmpegSubtitleDecoder {
 
         let mut stream_decoders: HashMap<DecoderKey, SubtitleStreamDecoderState> = HashMap::new();
         let mut min_seek_epoch: u64 = 0;
+        let mut current_options: Arc<SourceOptions> = Arc::new(SourceOptions::default());
         let mut open_backoff: HashMap<DecoderKey, Instant> = HashMap::new();
         let decode_errors = crate::error::ErrorLogger::default();
 
         loop {
             match control_rx.try_recv() {
-                Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => {
+                Ok(DecoderControl::SetSource { options, .. }) => {
+                    current_options = options;
+                    stream_decoders.clear();
+                    continue;
+                }
+                Ok(DecoderControl::Flush) => {
                     stream_decoders.clear();
                     continue;
                 }
@@ -1868,6 +1909,7 @@ impl SubtitleDecoderWorker for FfmpegSubtitleDecoder {
                     packet.source_uri.clone(),
                     packet.stream_index,
                     parameters,
+                    current_options.as_ref(),
                 ) {
                     Ok(decoder) => {
                         open_backoff.remove(&key);
@@ -1910,6 +1952,7 @@ impl SubtitleStreamDecoderState {
         source_uri: Arc<str>,
         stream_index: usize,
         parameters: Option<StreamParameters>,
+        options: &SourceOptions,
     ) -> Result<Self> {
         let (time_base, context) = match parameters {
             Some(parameters) => {
@@ -1931,7 +1974,7 @@ impl SubtitleStreamDecoderState {
                 (time_base, context)
             }
             None => {
-                let input = ffmpeg::format::input(&*source_uri).map_err(|err| {
+                let input = open_source_for_decoder(&source_uri, options, |err| {
                     subtitle_backend_error(format!(
                         "failed to open source '{}' for subtitle stream {stream_index}: {err}",
                         source_uri

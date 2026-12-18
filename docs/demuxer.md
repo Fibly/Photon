@@ -13,18 +13,57 @@ pub struct MediaSource {
     pub base: Base,
     pub uri: String,
     pub stream_selection: StreamSelection,
+    pub options: Box<SourceOptions>,
 }
 
 impl MediaSource {
     pub fn new(uri: impl Into<String>) -> Self;
     pub fn with_stream_selection(self, selection: StreamSelection) -> Self;
+    pub fn with_options(self, options: SourceOptions) -> Self;
     pub fn stream_selection(&self) -> StreamSelection;
+    pub fn options(&self) -> &SourceOptions;
 }
 ```
 
 `uri` is whatever FFmpeg's `avformat_open_input` accepts: a local path (quoted
 paths with spaces are fine) or a protocol URI supported by the linked FFmpeg
-build. See [formats.md](formats.md) for network limitations.
+build. See [formats.md](formats.md) for the network protocol list.
+
+## Remote source options
+
+`SourceOptions` (attach via `MediaSource::with_options`) carries everything a
+remote source needs at open time:
+
+```rust
+SourceOptions::default()
+    .with_header("Authorization", "MediaBrowser Token=\"...\"")   // HTTP headers
+    .with_user_agent("my-player/1.0")
+    .with_timeout(Duration::from_secs(10))                        // rw_timeout
+    .with_reconnect(true)                                         // reconnect on network EOF
+    .with_option("probesize", "1M")                               // raw AVOptions
+    .with_cache(cache, Some("stable-item-id"))                    // opt-in disk cache
+```
+
+Behavior details:
+
+- **Headers are never logged.** `SourceOptions`' `Debug` redacts header values,
+  and remote URIs are sanitized (query strings stripped) in every event payload
+  and error message, so tokens never reach logs or `LoadFailed` events.
+- **Cancellation**: every load carries a cancel token shared with the runtime;
+  a superseded load, `stop`, or `shutdown` flips it, and the demuxer's FFmpeg
+  interrupt callback aborts a stalled network open/read promptly instead of
+  wedging until the timeout fires. Superseded loads emit no `LoadFailed`.
+- **Decoders**: when codec parameters are not published (no `parameters_slot`),
+  the decoders' fallback opens reuse the same options, so remote sources keep
+  their auth headers and timeouts.
+- **Cache** (`http-cache` feature, opt-in): progressive (`Range`-capable)
+  HTTP(S) sources are read through a disk block cache — 4 MiB blocks, LRU
+  eviction, `ETag`/`Last-Modified` invalidation, and no credentials on disk.
+  Cache keys default to a hash of the sanitized URI; pass a stable app-side id
+  (e.g. a Jellyfin item/source id) to avoid duplicates when query tokens
+  rotate. HLS sources bypass the cache by design (playlist-level URL options
+  must propagate to child requests, which requires FFmpeg's native protocol
+  layer).
 
 ## Adaptive sources (HLS)
 
@@ -88,9 +127,8 @@ How it works underneath:
 
 Caveats:
 
-- Network protocols are disabled in the bundled FFmpeg build, so adaptive
-  sources are limited to local/file playlists until FFmpeg is rebuilt with
-  network enabled (`vcpkg install ffmpeg[core,network]:x64-windows`). The
+- Network sources need an FFmpeg build with the `network` feature
+  (`vcpkg install ffmpeg[network]:x64-windows`). The
   `--doctor` probe reports what the linked build supports.
 - VOD playlists only; live (sliding-window) playlists have no stable
   timeline to switch within.

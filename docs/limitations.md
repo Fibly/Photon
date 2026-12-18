@@ -28,7 +28,7 @@ additional work.
 | --- | --- |
 | HDR | Tone-mapped (BT.2390) to SDR in the GPU shader (windowed) or CPU converter (offscreen); source peak parsed from MaxCLL/mastering-display side data, with a 1000 cd/m² fallback for untagged sources. MaxFALL is surfaced but not used for tone mapping |
 | Hardware decode | None (software only); `ffmpeg-next` 9.x lacks hwaccel context access |
-| Network | Disabled in the current FFmpeg build (`CONFIG_NETWORK 0`) |
+| Network | HTTP(S) sources work with the `network` FFmpeg feature (schannel TLS on Windows); HLS segment responses are not disk-cached |
 | 10-bit | Downconverted to 8-bit YUV420P before conversion |
 | Subtitles | Text/ASS/bitmap cues decode and are scheduled to display time (`SubtitleCue`/`SubtitleCleared`, `active_subtitle()`); bitmap cues carry RGBA payloads the consumer composites — the engine does not render cues into video frames, and ASS styling is not applied (tags are stripped) |
 | Audio | F32 devices only; runtime track switching applies a full per-kind selection reload (`switch_streams`), not a gapless swap |
@@ -119,11 +119,16 @@ additional work.
 - Adaptive streaming: HLS master playlists are supported with quality-variant
   discovery, manual `switch_variant` switching, and an opt-in automatic
   bitrate supervisor (`RuntimeConfig::adaptive_bitrate`) that moves between
-  variants from measured source throughput. Network protocols are disabled in
-  the current FFmpeg build, so adaptive sources are limited to local/file
-  playlists until FFmpeg is rebuilt with network enabled; DASH is unsupported
-  (`libxml2` is disabled); audio renditions (`EXT-X-MEDIA`) are not modeled.
-- Network protocols unavailable in the current build.
+  variants from measured source throughput. Adaptive sources work over
+  local/file **and** HTTP(S) playlists when the FFmpeg build has the
+  `network` feature; DASH is unsupported (`libxml2` is disabled); audio
+  renditions (`EXT-X-MEDIA`) are not modeled.
+- Remote sources: auth headers/timeouts/reconnect travel with the source
+  (`SourceOptions`); a shared cancel token aborts stalled network opens on
+  load/stop/shutdown (seeking during a stalled read is bounded by
+  `rw_timeout`); the opt-in disk cache covers progressive `Range`-capable
+  HTTP(S) sources — HLS segments are not cached, and no-range servers fall
+  back to FFmpeg's native protocol path.
 
 ### API/operations
 
@@ -147,7 +152,6 @@ additional work.
 ## Suggested additions for a production player
 
 - Packaging: bundle FFmpeg DLLs, add an installer, verify LGPL compliance.
-- Enable FFmpeg network protocols if remote playback is needed.
 - Add hardware decode (the windowed GPU YUV sampling path already exists).
 - Add a subtitle overlay to the windowed/Vulkan presenter (bitmap compositing
   plus text rasterization, ideally ASS styling) or integrate a renderer.

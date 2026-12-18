@@ -86,22 +86,27 @@ Even when FFmpeg can decode a format, the engine imposes some rules:
 
 ## Network and protocols
 
-**This build has `CONFIG_NETWORK 0`.** Enabled protocols are local/pipe-style:
+Remote sources are supported when the linked FFmpeg build was compiled with the
+`network` feature (the vcpkg build links TLS via schannel on Windows).
+`--doctor` enumerates the compiled protocol handlers with `avio_enum_protocols`
+rather than trusting a build flag, so it reports the authoritative list.
 
-`ASYNC`, `CACHE`, `CONCAT`, `CONCATF`, `CRYPTO`, `DATA`, `FD`, `FILE`, `MD5`,
-`PIPE`, `PROMPEG`, `SHARED`, `SUBFILE`, `TEE`, `WINDOWS_HANDLE`.
+Enabled protocols in the default `ffmpeg[network]` build include:
+
+`ASYNC`, `CACHE`, `CONCAT`, `CONCATF`, `CRYPTO`, `DATA`, `FD`, `FILE`, `FTP`,
+`GOPHER`, `GOPHERS`, `HTTP`, `HTTPPROXY`, `HTTPS`, `MD5`, `MMST`, `MMST`,
+`PIPE`, `RTMP`, `RTP`, `SRTP`, `SUBFILE`, `TCP`, `TEE`, `TLS`, `DTLS`, `UDP`,
+`WINDOWS_HANDLE` and more — run `--doctor` for the authoritative list.
 
 Consequences:
 
 - Local files work.
-- `pipe:`, `concat:`, `fd:`, `data:`, and similar work.
-- `http://`, `https://`, `rtsp://`, `rtmp://`, `udp://`, HLS over HTTP, etc. do
-  **not** work with this build, despite the API accepting a "URI" string.
-- The HLS demuxer itself **is** compiled in, so adaptive streaming over local
-  playlists works: an HLS master playlist on disk exposes every quality
-  variant (`MediaInfo::variants`) and can be switched with
-  `EngineRuntime::switch_variant` (see [demuxer.md](demuxer.md)).
-- To enable network sources, rebuild FFmpeg with network support
+- `http://` and `https://` sources play and seek, with auth headers, timeouts,
+  reconnect, and an optional disk cache (`--cache-dir` /
+  `MediaSource::with_options`); see [demuxer.md](demuxer.md).
+- HLS over HTTP works with the demuxer below: playlist-level URL options
+  (auth headers, user agent) propagate to child playlist/segment requests.
+- To enable network in a custom FFmpeg build, rebuild with network support
   (`--enable-network` and the relevant protocols) and rebuild the crate.
 
 ## Verifying support
@@ -121,6 +126,7 @@ The engine reports the concrete stream codec name in `MediaInfo` (for example
 - No hardware-accelerated decode (NVDEC/D3D11VA) — software decode only.
 - HDR sources without MaxCLL/mastering side data fall back to a 1000 cd/m²
   tone-mapping peak; MaxFALL is surfaced but not used for tone mapping.
-- No network streaming in the current build.
+- HLS segment responses are not cached on disk (only progressive/range sources
+  use the source cache); DASH is unsupported.
 - No on-screen subtitle rendering (cues are decoded, scheduled, and exposed;
   compositing/rasterizing them is the consumer's job).

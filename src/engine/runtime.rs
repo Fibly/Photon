@@ -428,6 +428,12 @@ struct EngineControl {
     /// switches can reuse it (unspecified kinds keep their selection; only
     /// the explicitly requested kinds are rewritten).
     loaded_source: Mutex<Option<MediaSource>>,
+    /// Cancel token of the demuxer open currently in flight. `load` swaps in
+    /// a fresh token (flipping the old one), `stop` and `shutdown` flip the
+    /// current one; the demuxer's FFmpeg interrupt callback polls it so a
+    /// stalled network open/read aborts promptly instead of wedging until
+    /// its timeout fires.
+    open_cancel: Mutex<Arc<AtomicBool>>,
     ended: Arc<AtomicBool>,
     /// Monotonic seek generation, stamped onto packets by the demuxer so
     /// decoders can drop stale in-flight packets from before a seek.
@@ -692,6 +698,7 @@ impl EngineRuntime {
             event_tx: events_tx,
             media_info,
             loaded_source: Mutex::new(None),
+            open_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             ended,
             seek_epoch: AtomicU64::new(0),
             source_throughput,
@@ -939,6 +946,10 @@ impl EngineRuntime {
             .control
             .send_subtitle_scheduler(SchedulerControl::Shutdown);
         let _ = self.control.shutdown_demux_dispatch();
+        // Abort any network open/read still in flight so the demuxer
+        // processes the shutdown below instead of staying wedged until its
+        // read timeout fires.
+        self.control.cancel_open();
         let _ = self.control.send_demux(DemuxControl::Shutdown);
 
         collect_join(
@@ -1025,6 +1036,15 @@ impl Drop for EngineRuntime {
 }
 
 impl EngineControl {
+    /// Flips the cancel token of the demuxer open currently in flight, so a
+    /// stalled network open/read aborts promptly. Cheap when nothing is
+    /// loading.
+    fn cancel_open(&self) {
+        if let Ok(slot) = self.open_cancel.lock() {
+            slot.store(true, Ordering::Release);
+        }
+    }
+
     /// Latest probed metadata for the loaded source, if any.
     fn media_info(&self) -> Option<MediaInfo> {
         match self.media_info.lock() {
@@ -1205,11 +1225,20 @@ impl EngineControl {
     /// [PlaybackEvent::LoadFailed] and metadata as [PlaybackEvent::SourceInfo].
     fn load(&self, source: MediaSource) -> Result<()> {
         let source_uri: Arc<str> = Arc::from(source.uri.as_str());
+        // Fresh cancel token for this load; the previous one (if any) is
+        // flipped so an in-flight network open/read aborts immediately
+        // instead of blocking the demuxer thread through its whole timeout.
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Ok(mut slot) = self.open_cancel.lock() {
+            let previous = std::mem::replace(&mut *slot, cancel.clone());
+            previous.store(true, Ordering::Release);
+        }
         self.ended.store(false, Ordering::Release);
         if let Ok(mut slot) = self.loaded_source.lock() {
             *slot = Some(source.clone());
         }
 
+        let options = Arc::new((*source.options).clone());
         self.dispatch_engine_command(EngineCommand::Load {
             source: source.clone(),
         })?;
@@ -1234,11 +1263,16 @@ impl EngineControl {
         self.set_demux_dispatch_source(source_uri.clone())?;
         self.send_video_decoder(DecoderControl::SetSource {
             source_uri: source_uri.clone(),
+            options: options.clone(),
         })?;
         self.send_audio_decoder(DecoderControl::SetSource {
             source_uri: source_uri.clone(),
+            options: options.clone(),
         })?;
-        self.send_subtitle_decoder(DecoderControl::SetSource { source_uri: source_uri.clone() })?;
+        self.send_subtitle_decoder(DecoderControl::SetSource {
+            source_uri: source_uri.clone(),
+            options,
+        })?;
         // The scheduler only accepts cues tagged with the current source, so
         // cues still in flight from the previous source are dropped by the
         // scheduler itself rather than racing this reset.
@@ -1254,7 +1288,7 @@ impl EngineControl {
         // that — it can run after a fast-following `play` has already fed
         // new-source frames into the channel.
         self.drain_decoded_video();
-        self.send_demux(DemuxControl::Load { source })?;
+        self.send_demux(DemuxControl::Load { source, cancel })?;
         Ok(())
     }
 
@@ -1550,6 +1584,8 @@ impl EngineControl {
 
     /// Stops playback, rewinds to the start, and flushes the pipeline.
     fn stop(&self) -> Result<()> {
+        // Abort any network open/read in flight before queueing the stop.
+        self.cancel_open();
         self.dispatch_engine_command(EngineCommand::Stop)?;
         self.send_demux(DemuxControl::Stop)?;
         self.flush_demux_dispatch()?;
@@ -2036,7 +2072,7 @@ mod tests {
 
             loop {
                 match control_rx.recv() {
-                    Ok(DemuxControl::Load { source }) => {
+                    Ok(DemuxControl::Load { source, .. }) => {
                         previous_source = current_source.take();
                         current_source = Some(Arc::from(source.uri));
                     }
@@ -2953,7 +2989,7 @@ mod tests {
 
             loop {
                 match control_rx.recv() {
-                    Ok(DemuxControl::Load { source }) => {
+                    Ok(DemuxControl::Load { source, .. }) => {
                         event_sink.send(PlaybackEvent::SourceInfo(MediaInfo {
                             source_uri: source.uri.clone(),
                             duration_micros: None,

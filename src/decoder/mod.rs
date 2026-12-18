@@ -10,7 +10,7 @@ use crate::{
         Base, ColorRange, ColorSpace, ColorTransfer, HasBase, HdrMetadata, MediaTime, StreamKind,
         VideoPixelFormat,
     },
-    demuxer::DemuxedPacket,
+    demuxer::{DemuxedPacket, SourceOptions},
     error::{EngineError, Result},
     events::SubtitleCue,
 };
@@ -235,6 +235,10 @@ impl HasBase for DecodedAudioFrame {
 pub enum DecoderControl {
     SetSource {
         source_uri: Arc<str>,
+        /// Transport options of the source (auth headers, timeouts, cache),
+        /// used by a decoder's fallback open when no codec parameters were
+        /// published for the stream being decoded.
+        options: Arc<SourceOptions>,
     },
     Flush,
     FlushAndSync {

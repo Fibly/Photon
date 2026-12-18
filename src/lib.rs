@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod cache;
 pub mod clock;
 #[cfg(feature = "ffmpeg")]
 pub mod codec_parameters;
@@ -18,6 +19,7 @@ pub use error::{EngineError, Result};
 pub mod prelude {
     #[cfg(feature = "audio")]
     pub use crate::audio::{AudioFrameSink, CpalAudioOutputConfig};
+    pub use crate::cache::{SourceCache, SourceCacheConfig};
     pub use crate::clock::MasterClock;
     pub use crate::core::{ColorRange, ColorSpace, MediaTime, VideoPixelFormat};
     pub use crate::decoder::{DecodedAudioFrame, DecodedVideoFrame};

@@ -27,34 +27,47 @@ fn main() -> anyhow::Result<()> {
 
     #[cfg(all(feature = "ffmpeg", feature = "audio", feature = "vulkan"))]
     {
-        let (mode, source) = if first_arg.as_deref() == Some("--cli") {
-            ("cli", args.next())
-        } else if first_arg.as_deref() == Some("--window") {
-            ("window", args.next())
-        } else {
-            ("window", first_arg)
-        };
+        let mut windowed_mode = true;
+        let mut positional: Vec<String> = Vec::new();
+        if let Some(first) = first_arg {
+            match first.as_str() {
+                "--cli" => windowed_mode = false,
+                "--window" => {}
+                other => positional.push(other.to_string()),
+            }
+        }
+        for arg in args {
+            positional.push(arg);
+        }
 
-        let Some(source_uri) = source else {
+        let (source_uri, options) = parse_source_options(&positional)?;
+        let Some(source_uri) = source_uri else {
             print_usage(&binary_name);
             return Ok(());
         };
+        let source = MediaSource::new(source_uri).with_options(options);
 
-        if mode == "cli" {
-            return run_cli(&binary_name, source_uri);
+        if windowed_mode {
+            return media_playback_engine::player::run_windowed(source);
         }
-
-        media_playback_engine::player::run_windowed(source_uri)
+        run_cli(&binary_name, source)
     }
 
     #[cfg(all(feature = "ffmpeg", feature = "audio", not(feature = "vulkan")))]
     {
-        let Some(source_uri) = first_arg else {
+        let mut positional: Vec<String> = Vec::new();
+        if let Some(first) = first_arg {
+            positional.push(first);
+        }
+        for arg in args {
+            positional.push(arg);
+        }
+        let (source_uri, options) = parse_source_options(&positional)?;
+        let Some(source_uri) = source_uri else {
             print_usage(&binary_name);
             return Ok(());
         };
-
-        return run_cli(&binary_name, source_uri);
+        return run_cli(&binary_name, MediaSource::new(source_uri).with_options(options));
     }
 
     #[cfg(not(all(feature = "ffmpeg", feature = "audio")))]
@@ -66,12 +79,12 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(all(feature = "ffmpeg", feature = "audio"))]
-fn run_cli(binary_name: &str, source_uri: String) -> anyhow::Result<()> {
+fn run_cli(binary_name: &str, source: MediaSource) -> anyhow::Result<()> {
     let mut runtime = EngineBuilder::new()
         .with_ffmpeg_cpal_audio_output(CpalAudioOutputConfig::default())
         .build()?;
 
-    runtime.load(MediaSource::new(source_uri))?;
+    runtime.load(source)?;
     runtime.play()?;
 
     println!(
@@ -137,6 +150,75 @@ fn run_cli(binary_name: &str, source_uri: String) -> anyhow::Result<()> {
     println!("Playback runtime stopped.");
     print_usage(binary_name);
     Ok(())
+}
+
+/// Parses CLI transport options into a [`media_playback_engine::demuxer::SourceOptions`].
+///
+/// Recognized flags (each followed by one value):
+/// `--header "Name: Value"`, `--user-agent <agent>`, `--timeout <millis>`,
+/// `--cache-dir <path>`. Any other argument is the positional media source.
+#[cfg(all(feature = "ffmpeg", feature = "audio"))]
+fn parse_source_options(
+    args: &[String],
+) -> anyhow::Result<(
+    Option<String>,
+    media_playback_engine::demuxer::SourceOptions,
+)> {
+    use media_playback_engine::demuxer::SourceOptions;
+    use std::{path::PathBuf, time::Duration};
+
+    let next_value = |args: &[String], index: usize, name: &str| -> anyhow::Result<String> {
+        args.get(index + 1)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("{name} expects a value"))
+    };
+
+    let mut source: Option<String> = None;
+    let mut options = SourceOptions::default();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "--header" => {
+                let value = next_value(args, index, "--header")?;
+                let Some((name, header_value)) = value.split_once(':') else {
+                    anyhow::bail!("--header expects 'Name: Value', got '{value}'");
+                };
+                options = options.with_header(name.trim(), header_value.trim());
+                index += 2;
+            }
+            "--user-agent" => {
+                options = options.with_user_agent(next_value(args, index, "--user-agent")?);
+                index += 2;
+            }
+            "--timeout" => {
+                let millis: u64 = next_value(args, index, "--timeout")?
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("--timeout expects a millisecond integer"))?;
+                options = options.with_timeout(Duration::from_millis(millis));
+                index += 2;
+            }
+            "--cache-dir" => {
+                let directory = next_value(args, index, "--cache-dir")?;
+                let config = media_playback_engine::cache::SourceCacheConfig {
+                    directory: PathBuf::from(directory),
+                    ..media_playback_engine::cache::SourceCacheConfig::default()
+                };
+                let cache = media_playback_engine::cache::SourceCache::new(config)?;
+                options = options.with_cache(cache, None);
+                index += 2;
+            }
+            other => {
+                if source.is_none() {
+                    source = Some(other.to_string());
+                } else {
+                    anyhow::bail!("unexpected argument '{other}'");
+                }
+                index += 1;
+            }
+        }
+    }
+    Ok((source, options))
 }
 
 fn run_doctor(binary_name: &str) {    println!("Media Playback Engine doctor");
@@ -282,7 +364,7 @@ fn run_doctor(binary_name: &str) {    println!("Media Playback Engine doctor");
 
     println!("\nFFmpeg prerequisites are incomplete.");
     println!("Recommended path (Windows):");
-    println!("1) Install vcpkg and run: vcpkg install ffmpeg:x64-windows");
+    println!("1) Install vcpkg and run: vcpkg install ffmpeg[network]:x64-windows");
     println!("2) Set VCPKG_ROOT to your vcpkg folder");
     println!("3) Run: vcpkg integrate install");
     println!("4) Install LLVM: winget install -e --id LLVM.LLVM");
@@ -306,32 +388,45 @@ fn run_doctor(binary_name: &str) {    println!("Media Playback Engine doctor");
 fn ffmpeg_capability_check() -> DoctorCheck {
     use std::ffi::CStr;
 
-    let network_enabled = unsafe {
-        let config = ffmpeg_next::ffi::avformat_configuration();
-        !config.is_null()
-            && CStr::from_ptr(config)
-                .to_string_lossy()
-                .contains("--enable-network")
-    };
+    // Enumerate the compiled protocol handlers: the configuration string is
+    // an unreliable marker for network support (vcpkg builds do not include
+    // `--enable-network` in it even when the feature is on).
+    let mut protocols: Vec<String> = Vec::new();
+    unsafe {
+        let mut opaque: *mut core::ffi::c_void = std::ptr::null_mut();
+        loop {
+            let raw = ffmpeg_next::ffi::avio_enum_protocols(&mut opaque, 0);
+            if raw.is_null() {
+                break;
+            }
+            protocols.push(CStr::from_ptr(raw).to_string_lossy().to_string());
+        }
+    }
+    let http_enabled = protocols.iter().any(|protocol| protocol == "http")
+        && protocols.iter().any(|protocol| protocol == "https");
     let hls_demuxer = unsafe {
         !ffmpeg_next::ffi::av_find_input_format(c"hls".as_ptr().cast()).is_null()
     };
 
-    let detail = match (hls_demuxer, network_enabled) {
-        (true, true) => {
-            "HLS demuxer available; network protocols enabled (HTTP(S) adaptive sources work)"
-                .to_string()
-        }
-        (true, false) => {
+    let protocol_list = if protocols.is_empty() {
+        "none".to_string()
+    } else {
+        protocols.join(", ")
+    };
+    let detail = match (hls_demuxer, http_enabled) {
+        (true, true) => format!(
+            "HLS demuxer available; network protocols enabled, so HTTP(S) adaptive \
+             sources work. Protocols: {protocol_list}"
+        ),
+        (true, false) => format!(
             "HLS demuxer available; network protocols disabled, so adaptive streaming is \
              limited to local/file playlists. Enable with \
-             vcpkg install ffmpeg[core,network]:x64-windows"
-                .to_string()
-        }
-        (false, _) => {
-            "HLS demuxer not available in this FFmpeg build; adaptive streaming is unsupported"
-                .to_string()
-        }
+             vcpkg install ffmpeg[network]:x64-windows. Protocols: {protocol_list}"
+        ),
+        (false, _) => format!(
+            "HLS demuxer not available in this FFmpeg build; adaptive streaming is \
+             unsupported. Protocols: {protocol_list}"
+        ),
     };
 
     DoctorCheck {
@@ -348,11 +443,13 @@ fn print_usage(binary_name: &str) {
     {
         println!("  {binary_name} [--window] <media-path-or-uri>");
         println!("  {binary_name} --cli <media-path-or-uri>");
+        println!("  Options: --header \"Name: Value\" | --user-agent <agent> | --timeout <millis> | --cache-dir <path>");
         println!(r#"Example: {binary_name} "C:\media\sample.mp4""#);
     }
     #[cfg(all(feature = "ffmpeg", feature = "audio", not(feature = "vulkan")))]
     {
         println!("  {binary_name} <media-path-or-uri>");
+        println!("  Options: --header \"Name: Value\" | --user-agent <agent> | --timeout <millis> | --cache-dir <path>");
         println!(r#"Example: {binary_name} "C:\media\sample.mp4""#);
     }
     #[cfg(not(all(feature = "ffmpeg", feature = "audio")))]

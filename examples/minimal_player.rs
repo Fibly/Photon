@@ -13,7 +13,9 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(2);
     };
 
-    media_playback_engine::player::run_windowed(source)
+    media_playback_engine::player::run_windowed(media_playback_engine::demuxer::MediaSource::new(
+        source,
+    ))
 }
 
 #[cfg(not(all(feature = "ffmpeg", feature = "audio", feature = "vulkan")))]

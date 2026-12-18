@@ -122,7 +122,7 @@ fn toggle_playback(runtime: &Arc<EngineRuntime>) {
 }
 
 struct WindowedApp {
-    source: String,
+    source: MediaSource,
     proxy: EventLoopProxy<AppEvent>,
     shared: LatestFrameSlot,
     events: Option<crossbeam_channel::Receiver<PlaybackEvent>>,
@@ -141,7 +141,7 @@ struct WindowedApp {
 }
 
 impl WindowedApp {
-    fn new(source: String, proxy: EventLoopProxy<AppEvent>, shared: LatestFrameSlot) -> Self {
+    fn new(source: MediaSource, proxy: EventLoopProxy<AppEvent>, shared: LatestFrameSlot) -> Self {
         Self {
             source,
             proxy,
@@ -214,8 +214,8 @@ impl WindowedApp {
         };
 
         runtime
-            .load(MediaSource::new(self.source.clone()))
-            .map_err(|err| format!("failed to load '{}': {err}", self.source))?;
+            .load(self.source.clone())
+            .map_err(|err| format!("failed to load '{}': {err}", self.source.uri))?;
         runtime
             .play()
             .map_err(|err| format!("failed to start playback: {err}"))?;
@@ -397,7 +397,7 @@ impl WindowedApp {
 
         window.set_title(&format!(
             "Media Playback Engine | {state} | {} | {} frames{subtitle}",
-            self.source, self.frames_presented
+            self.source.uri, self.frames_presented
         ));
     }
 
@@ -481,7 +481,7 @@ impl ApplicationHandler<AppEvent> for WindowedApp {
 /// Opens a window and plays `source` end-to-end with audio, using only the
 /// library API. Controls: `Space` play/pause, `Left`/`Right` seek -/+5s,
 /// `Q`/`Esc` quit.
-pub fn run_windowed(source: String) -> anyhow::Result<()> {
+pub fn run_windowed(source: MediaSource) -> anyhow::Result<()> {
     println!(
         "Windowed playback controls: Space = play/pause | Left/Right = seek -/+5s | Q/Esc = quit"
     );

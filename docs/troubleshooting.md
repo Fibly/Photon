@@ -94,8 +94,18 @@ From `Idle`, only `load`, `stop`, and `shutdown` are valid. Call `load()` first
 
 ### Network URL does not work
 
-This FFmpeg build has `CONFIG_NETWORK 0`. `http(s)`, `rtsp`, `rtmp`, etc. are
-unavailable. See [formats.md](formats.md#network-and-protocols).
+Remote playback needs an FFmpeg build with the `network` feature (vcpkg:
+`vcpkg install ffmpeg[network]:x64-windows`). Run `--doctor` — it enumerates
+the compiled protocol handlers (`http`, `https`, `tcp`, `tls`, ...) and is the
+authoritative check. If protocols are present but the source still fails:
+
+- Auth: pass headers via `--header "Name: Value"` or `MediaSource::with_options`
+  (see [demuxer.md](demuxer.md#remote-source-options)); a 401 surfaces as
+  `LoadFailed`.
+- Timeouts: `--timeout <millis>` bounds stalled connections; superseded loads
+  are canceled via the interrupt token and emit no `LoadFailed`.
+
+See [formats.md](formats.md#network-and-protocols).
 
 ### Subtitles missing
 

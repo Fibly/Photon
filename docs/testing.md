@@ -73,12 +73,30 @@ same controls with probe backends: `switch_streams_applies_selection_mid_playbac
 mismatch, no-source rejection) and the pure ABR policy tests
 (`abr_decision_*`).
 
+`tests/network_sources.rs` (features `ffmpeg`, `http-cache`) spins up its own
+std-only HTTP server on a loopback port (HEAD/GET with `Range`, `ETag`,
+`Accept-Ranges`, optional required auth header, per-request stats) and
+self-generates MPEG-TS fixtures, so it needs no network beyond the loopback
+and no external media. Tests skip with a clear message when the linked FFmpeg
+build has no network:
+
+| Test | Verifies |
+| --- | --- |
+| `remote_http_source_plays_with_auth_header` | Progressive source over HTTP: open, `SourceInfo`, auth header observed |
+| `remote_http_source_without_auth_fails_to_load` | HTTP 401 without the header emits `LoadFailed` |
+| `remote_http_source_seek_issues_range_requests` | Seek over HTTP produces byte-range requests |
+| `stalled_remote_open_is_canceled_by_shutdown` | The shared cancel token aborts a stalled open so shutdown is prompt |
+| `hls_over_http_requires_auth_for_playlists_and_segments` | `hls.c` propagates URL options to master/variant/segment requests |
+| `cached_remote_source_reuses_blocks_on_second_load` (`http-cache`) | Disk block cache serves the second load with zero range requests |
+| `cached_source_bypasses_cache_without_range_support` (`http-cache`) | No-range servers fall back to FFmpeg's native protocol path |
+
 ## CI
 
 `.github/workflows/ci.yml` has three jobs:
 
-1. **ffmpeg-cache** (Windows) — builds `ffmpeg:x64-windows` once via vcpkg and
-   caches the tree.
+1. **ffmpeg-cache** (Windows) — builds `ffmpeg[network]:x64-windows` once via
+   vcpkg (the `network` feature enables HTTP(S); the cache key is bumped to
+   force a rebuild when it changes) and caches the tree.
 2. **windows** — installs LLVM + pkg-config, then runs
    `scripts/ci-windows.sh`.
 3. **linux** — clippy/check/test with default features to guard the

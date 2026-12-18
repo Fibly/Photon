@@ -8,7 +8,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   VCPKG_REVISION: ba33ef1a2fb3c6519e819cd767bb8fd1677f1323
-  VCPKG_CACHE_KEY: vcpkg-ffmpeg-x64-windows-v4-ba33ef1
+  # v5: `network` feature enables HTTP(S)/TLS (schannel on Windows).
+  VCPKG_CACHE_KEY: vcpkg-ffmpeg-x64-windows-v5-network-ba33ef1
 
 jobs:
   # Builds FFmpeg once and saves the vcpkg tree; test failures elsewhere
@@ -41,7 +42,7 @@ jobs:
           $ErrorActionPreference = 'Continue'
           $PSNativeCommandUseErrorActionPreference = $false
           $log = "$env:RUNNER_TEMP\vcpkg-install.log"
-          & "$env:VCPKG_ROOT\vcpkg.exe" install ffmpeg:x64-windows --clean-buildtrees-after-build 2>&1 |
+          & "$env:VCPKG_ROOT\vcpkg.exe" install ffmpeg[network]:x64-windows --clean-buildtrees-after-build 2>&1 |
             Tee-Object -FilePath $log
           if ($LASTEXITCODE -ne 0) {
             Get-Content $log -Tail 25 | ForEach-Object { "::error::$_" }

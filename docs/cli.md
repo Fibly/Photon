@@ -14,6 +14,31 @@ was built with.
 The `--cli` / `--window` switch is only parsed in the full-stack build
 (`src/main.rs`).
 
+## Transport options
+
+Both the windowed and CLI player accept these flags before the source
+(processed in `src/main.rs::parse_source_options`):
+
+| Flag | Value | Effect |
+| --- | --- | --- |
+| `--header` | `"Name: Value"` | HTTP header sent with the source's requests (repeatable) |
+| `--user-agent` | `<agent>` | HTTP user agent override |
+| `--timeout` | `<millis>` | Connect/read timeout (`rw_timeout`) for the source |
+| `--cache-dir` | `<path>` | Route the source through an on-disk block cache (`http-cache`) |
+
+Example — a Jellyfin direct-stream URL with auth:
+
+```powershell
+cargo run --release --features full-stack -- `
+  --header "Authorization: MediaBrowser Token=`"TOKEN`"" `
+  --header "X-Emby-Token: TOKEN" `
+  --cache-dir C:\Users\me\AppData\Local\player\cache `
+  "https://server.example/Videos/abc/stream.mkv?Token=..."
+```
+
+Remote URIs are sanitized (query strings stripped) in logs and events, so
+tokens never leak through `LoadFailed`/`SourceInfo`.
+
 ## Windowed player
 
 ```powershell

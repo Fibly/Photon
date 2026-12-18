@@ -1,4 +1,11 @@
-use std::{sync::Arc, thread, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use ffmpeg_next as ffmpeg;
@@ -10,7 +17,10 @@ use crate::{
     events::{AudioStreamInfo, EventSink, MediaInfo, PlaybackEvent, StreamInfo, VariantInfo, VideoStreamInfo},
 };
 
-use super::{DemuxControl, DemuxedPacket, DemuxerWorker, MediaSource, StreamSelection};
+use super::{
+    DemuxControl, DemuxedPacket, DemuxerWorker, MediaSource, SourceOptions, StreamSelection,
+    is_remote_uri, sanitize_source_uri,
+};
 
 #[derive(Debug, Clone)]
 pub struct FfmpegDemuxerConfig {
@@ -217,7 +227,7 @@ impl DemuxerWorker for FfmpegDemuxer {
                     // hot-spin, and keep the session alive.
                     read_errors.report(&format!(
                         "demux read from '{}' failed (continuing): {read_err}",
-                        active.source_uri
+                        sanitize_source_uri(&active.source_uri)
                     ));
                     thread::sleep(Duration::from_millis(2));
                     continue;
@@ -369,6 +379,12 @@ struct ActiveInput {
     input: ffmpeg::format::context::Input,
     selected: SelectedStreams,
     selection: StreamSelection,
+    /// Transport options (auth headers, timeouts, reconnect, cache) the
+    /// source was opened with. Every reopen must reuse them.
+    options: Arc<SourceOptions>,
+    /// Shared cancel token; polled by the FFmpeg interrupt callback so a
+    /// superseded load/stop/shutdown aborts a stalled open or read.
+    cancel: Arc<AtomicBool>,
     /// PTS of the selected video stream's first packet, when it is later
     /// than the container start. Recordings commonly begin with
     /// audio-only lead-in (or a late first keyframe): the earliest decodable
@@ -408,13 +424,153 @@ const VIDEO_START_MAX_LEAD_MICROS: i64 = 5_000_000;
 /// reorder buffer flushes past the target.
 const SEEK_PRIME_LEAD_MICROS: i64 = 1_000_000;
 
-impl ActiveInput {
-    fn open(source: MediaSource) -> Result<Self> {
-        let source_uri: Arc<str> = Arc::from(source.uri);
-        let selection = source.stream_selection;
-        let mut input = ffmpeg::format::input(&*source_uri).map_err(|err| {
-            backend_error(format!("failed to open media source '{source_uri}': {err}"))
+/// Buffer size for the cached-source custom AVIO context. Larger than the
+/// 32 KiB default so FFmpeg's probe bursts copy fewer disk round-trips.
+#[cfg(feature = "http-cache")]
+const STREAM_IO_BUFFER_SIZE: usize = 256 * 1024;
+
+/// Open failure carrying a ready-to-display message.
+struct OpenError(String);
+
+impl OpenError {
+    fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Interrupt callback polling the shared cancel token: `true` aborts the
+/// in-flight FFmpeg protocol open/read with `AVERROR_EXIT`.
+fn make_interrupt(cancel: Arc<AtomicBool>) -> impl FnMut() -> bool + Send + 'static {
+    move || cancel.load(Ordering::Relaxed)
+}
+
+/// True when a URI points at an HLS master/variant playlist. Playlists and
+/// their segments must use FFmpeg's native URL protocol so playlist-level
+/// URL options (auth headers, user agent) propagate to every child request;
+/// a custom AVIO context at the top level does not propagate them.
+#[cfg(feature = "http-cache")]
+fn is_hls_uri(source_uri: &str) -> bool {
+    let path = source_uri.split(['?', '#']).next().unwrap_or(source_uri);
+    path.to_ascii_lowercase().ends_with(".m3u8")
+}
+
+/// Builds the AVDictionary for a native FFmpeg open: pass-through AVOptions
+/// always, protocol options (auth headers, user agent, `rw_timeout`,
+/// reconnect) only for remote sources.
+pub(crate) fn build_protocol_dictionary(
+    source_uri: &str,
+    options: &SourceOptions,
+) -> ffmpeg::Dictionary<'static> {
+    let mut dictionary = ffmpeg::Dictionary::new();
+    for (key, value) in options.extra_options() {
+        dictionary.set(key, value);
+    }
+    if is_remote_uri(source_uri) {
+        if !options.headers().is_empty() {
+            let joined: String = options
+                .headers()
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}\r\n"))
+                .collect();
+            dictionary.set("headers", joined.trim_end_matches(['\r', '\n']));
+        }
+        if let Some(user_agent) = options.user_agent() {
+            dictionary.set("user_agent", user_agent);
+        }
+        if let Some(timeout) = options.timeout() {
+            dictionary.set("rw_timeout", timeout.as_micros().to_string().as_str());
+        }
+        if options.reconnect() {
+            dictionary.set("reconnect", "1");
+            dictionary.set("reconnect_streamed", "1");
+            dictionary.set("reconnect_delay_max", "5");
+        }
+    }
+    dictionary
+}
+
+/// AVDictionary for a cached-source custom AVIO open: avformat-level options
+/// only (the HTTP layer is driven by the Rust reader, so protocol options
+/// would be meaningless here).
+#[cfg(feature = "http-cache")]
+fn build_extra_dictionary(options: &SourceOptions) -> ffmpeg::Dictionary<'static> {
+    let mut dictionary = ffmpeg::Dictionary::new();
+    for (key, value) in options.extra_options() {
+        dictionary.set(key, value);
+    }
+    dictionary
+}
+
+/// Opens `source_uri` honoring the source's transport options.
+///
+/// Remote sources get the protocol dictionary plus the shared cancel token as
+/// the FFmpeg interrupt callback. When a cache is attached and the server
+/// supports ranged reads, the source is read through a `Read + Seek` block
+/// cache via a custom AVIO context instead of the native protocol layer.
+fn open_input(
+    source_uri: &str,
+    options: &SourceOptions,
+    cancel: &Arc<AtomicBool>,
+) -> std::result::Result<ffmpeg::format::context::Input, OpenError> {
+    let sanitized = sanitize_source_uri(source_uri);
+    let interrupt = make_interrupt(Arc::clone(cancel));
+
+    #[cfg(feature = "http-cache")]
+    if let Some(reader) =
+        cached_reader(source_uri, options, cancel, &sanitized).map_err(OpenError)?
+    {
+        let stream = ffmpeg::format::context::StreamIo::from_read_seek_with_capacity(
+            reader,
+            STREAM_IO_BUFFER_SIZE,
+        )
+        .map_err(|err| {
+            OpenError(format!("failed to build cached stream for '{sanitized}': {err}"))
         })?;
+        return ffmpeg::format::input_from_stream_with_interrupt(
+            stream,
+            Some(sanitized.as_str()),
+            Some(build_extra_dictionary(options)),
+            interrupt,
+        )
+        .map_err(|err| {
+            OpenError(format!("failed to open media source '{sanitized}' via cache: {err}"))
+        });
+    }
+
+    let dictionary = build_protocol_dictionary(source_uri, options);
+    ffmpeg::format::input_with_interrupt_and_dictionary(source_uri, interrupt, dictionary)
+        .map_err(|err| OpenError(format!("failed to open media source '{sanitized}': {err}")))
+}
+
+/// Returns the cache reader for a cacheable source, `None` to fall back to the
+/// native protocol path (non-remote, HLS, or a server without ranged reads),
+/// or an error when the probe itself failed (auth, DNS, timeouts, 4xx/5xx).
+#[cfg(feature = "http-cache")]
+fn cached_reader(
+    source_uri: &str,
+    options: &SourceOptions,
+    cancel: &Arc<AtomicBool>,
+    sanitized: &str,
+) -> std::result::Result<Option<crate::cache::http::HttpRangeReader>, String> {
+    let Some(cache) = options.cache() else {
+        return Ok(None);
+    };
+    if !is_remote_uri(source_uri) || is_hls_uri(source_uri) {
+        return Ok(None);
+    }
+    match crate::cache::http::maybe_cache_reader(source_uri, cache, options, cancel) {
+        Ok(reader) => Ok(reader),
+        Err(message) => Err(format!("cache probe failed for '{sanitized}': {message}")),
+    }
+}
+
+impl ActiveInput {
+    fn open(source: MediaSource, cancel: Arc<AtomicBool>) -> Result<Self> {
+        let source_uri: Arc<str> = Arc::from(source.uri);
+        let options = Arc::new(*source.options);
+        let selection = source.stream_selection;
+        let mut input = open_input(&source_uri, &options, &cancel)
+            .map_err(|err| backend_error(err.message().to_string()))?;
         let selected = SelectedStreams::from_input(&input, &selection);
         // Still images are demuxed by `image2` or a per-codec `*_pipe`
         // demuxer. These hand out their single packet during the open/probe
@@ -442,12 +598,15 @@ impl ActiveInput {
                 // packet with no PTS, and skipping the rewind would consume
                 // that packet and race the source to EOF.
                 if rewind_to_start(&mut input).is_err() {
-                    input = ffmpeg::format::input(&*source_uri).map_err(|err| {
-                        backend_error(format!(
-                            "failed to reopen media source '{source_uri}' after the \
-                             video-start scan: {err}"
-                        ))
-                    })?;
+                    input = open_input(&source_uri, &options, &cancel)
+                        .map_err(|err| {
+                            backend_error(format!(
+                                "failed to reopen media source '{}' after the \
+                                 video-start scan: {}",
+                                sanitize_source_uri(&source_uri),
+                                err.message()
+                            ))
+                        })?;
                 }
             }
             probed
@@ -466,6 +625,8 @@ impl ActiveInput {
             input,
             selected,
             selection,
+            options,
+            cancel,
             video_start,
             awaiting_keyframe: Vec::new(),
             still_image_bytes,
@@ -474,12 +635,14 @@ impl ActiveInput {
     }
 
     fn reopen(&mut self) -> Result<()> {
-        self.input = ffmpeg::format::input(&*self.source_uri).map_err(|err| {
-            backend_error(format!(
-                "failed to reopen media source '{}': {err}",
-                self.source_uri
-            ))
-        })?;
+        self.input = open_input(&self.source_uri, &self.options, &self.cancel)
+            .map_err(|err| {
+                backend_error(format!(
+                    "failed to reopen media source '{}': {}",
+                    sanitize_source_uri(&self.source_uri),
+                    err.message()
+                ))
+            })?;
         self.selected = SelectedStreams::from_input(&self.input, &self.selection);
         Ok(())
     }
@@ -655,17 +818,18 @@ fn apply_control(
     parameters_slot: &Option<ParametersSlot>,
 ) -> Result<bool> {
     match control {
-        DemuxControl::Load { source } => {
+        DemuxControl::Load { source, cancel } => {
             *playing = false;
             *seek_target = None;
             *hold_packets = false;
             let source_uri = source.uri.clone();
+            let sanitized = sanitize_source_uri(&source_uri);
 
-            match ActiveInput::open(source) {
+            match ActiveInput::open(source, cancel.clone()) {
                 Ok(active) => {
                     let info = probe_media_info(
                         &active.input,
-                        &active.source_uri,
+                        &sanitize_source_uri(&active.source_uri),
                         active.video_start,
                         &active.selected,
                     );
@@ -677,10 +841,15 @@ fn apply_control(
                 }
                 Err(err) => {
                     *active_input = None;
-                    event_sink.send(PlaybackEvent::LoadFailed {
-                        source: source_uri,
-                        message: err.to_string(),
-                    });
+                    // A superseded open is silent noise: the runtime flipped
+                    // the cancel token before queueing the newer control, so
+                    // the abort is expected and its event would only confuse.
+                    if !cancel.load(Ordering::Acquire) {
+                        event_sink.send(PlaybackEvent::LoadFailed {
+                            source: sanitized,
+                            message: err.to_string(),
+                        });
+                    }
                 }
             }
             Ok(false)
@@ -702,13 +871,13 @@ fn apply_control(
             *hold_packets = true;
             if let Some(active) = active_input.as_mut() {
                 if let Err(err) = active.seek_backward(target) {
-                    let source_uri = active.source_uri.to_string();
+                    let sanitized = sanitize_source_uri(&active.source_uri);
                     *active_input = None;
                     *playing = false;
                     *seek_target = None;
                     *hold_packets = false;
                     event_sink.send(PlaybackEvent::LoadFailed {
-                        source: source_uri,
+                        source: sanitized,
                         message: err.to_string(),
                     });
                 }

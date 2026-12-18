@@ -188,7 +188,7 @@ The test is skipped when `MEDIA_PLAYBACK_TEST_MEDIA` is not set. A second diagno
 ## Windows FFmpeg setup (recommended)
 
 1. Install vcpkg
-2. `vcpkg install ffmpeg:x64-windows`
+2. `vcpkg install ffmpeg[network]:x64-windows` (the `network` feature enables HTTP(S) playback with schannel TLS; note `ffmpeg[core,network]` would *drop* the default feature set)
 3. Set `VCPKG_ROOT` to the vcpkg folder
 4. `vcpkg integrate install`
 5. Install LLVM (prebuilt):

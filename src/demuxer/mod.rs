@@ -1,4 +1,8 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    fmt,
+    sync::Arc,
+    time::Duration,
+};
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -13,6 +17,136 @@ use crate::{
 #[cfg(feature = "ffmpeg")]
 pub use ffmpeg_backend::{FfmpegDemuxer, FfmpegDemuxerConfig};
 
+#[cfg(feature = "ffmpeg")]
+pub(crate) use ffmpeg_backend::build_protocol_dictionary;
+
+/// Transport options for remote/streaming sources: auth headers, timeouts,
+/// reconnect policy, and an optional on-disk cache.
+///
+/// Header values never appear in `Debug` output (which is where log lines and
+/// error reports take their text), and query strings of remote URIs are
+/// stripped by [`sanitize_source_uri`] before they reach event payloads or
+/// error messages.
+#[derive(Clone, Default)]
+pub struct SourceOptions {
+    /// HTTP headers sent with every request (e.g. `Authorization`).
+    headers: Vec<(String, String)>,
+    user_agent: Option<String>,
+    /// Bound on connect and read waits. Maps to FFmpeg's `rw_timeout`
+    /// (native protocol opens) and the HTTP client's own timeouts.
+    timeout: Option<Duration>,
+    /// Reconnect after network EOF/disconnect instead of failing the source.
+    reconnect: bool,
+    /// Raw pass-through AVOptions (`probesize`, `analyzeduration`,
+    /// `http_persistent`, ...).
+    extra_options: Vec<(String, String)>,
+    /// Shared on-disk cache for progressive (`Range`-capable) sources.
+    cache: Option<Arc<crate::cache::SourceCache>>,
+    /// Stable per-source identity used as the cache key (e.g. a Jellyfin
+    /// item/source id). Defaults to a hash of the sanitized URI.
+    cache_key: Option<String>,
+}
+
+impl SourceOptions {
+    /// Builder: sends an HTTP header with every request for this source.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Builder: overrides the HTTP user agent.
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> Self {
+        self.user_agent = Some(user_agent.into());
+        self
+    }
+
+    /// Builder: bounds connect/read waits at `timeout` (0 disables).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Builder: reconnect after network EOF/disconnect.
+    pub fn with_reconnect(mut self, reconnect: bool) -> Self {
+        self.reconnect = reconnect;
+        self
+    }
+
+    /// Builder: pass-through AVOption for the FFmpeg open.
+    pub fn with_option(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_options.push((name.into(), value.into()));
+        self
+    }
+
+    /// Builder: reads the source through `cache` (opt-in disk cache).
+    pub fn with_cache(
+        mut self,
+        cache: impl Into<Arc<crate::cache::SourceCache>>,
+        cache_key: Option<String>,
+    ) -> Self {
+        self.cache = Some(cache.into());
+        self.cache_key = cache_key;
+        self
+    }
+
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    pub fn user_agent(&self) -> Option<&str> {
+        self.user_agent.as_deref()
+    }
+
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    pub fn reconnect(&self) -> bool {
+        self.reconnect
+    }
+
+    pub fn extra_options(&self) -> &[(String, String)] {
+        &self.extra_options
+    }
+
+    pub fn cache(&self) -> Option<&Arc<crate::cache::SourceCache>> {
+        self.cache.as_ref()
+    }
+
+    pub fn cache_key(&self) -> Option<&str> {
+        self.cache_key.as_deref()
+    }
+}
+
+impl fmt::Debug for SourceOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SourceOptions")
+            .field("headers", &format_args!("[{} header(s)]", self.headers.len()))
+            .field("user_agent", &self.user_agent)
+            .field("timeout", &self.timeout)
+            .field("reconnect", &self.reconnect)
+            .field("extra_options", &self.extra_options)
+            .field(
+                "cache",
+                &self.cache.as_ref().map(|_| "SourceCache").is_some(),
+            )
+            .field("cache_key", &self.cache_key)
+            .finish()
+    }
+}
+
+/// Strips query strings and fragments from a remote URI so tokens never land
+/// in logs, event payloads, or cache metadata.
+pub(crate) fn sanitize_source_uri(uri: &str) -> String {
+    let sanitized = uri.split(['?', '#']).next().unwrap_or(uri);
+    sanitized.to_string()
+}
+
+/// True when a URI is an HTTP(S) remote source.
+pub(crate) fn is_remote_uri(uri: &str) -> bool {
+    uri.starts_with("http://") || uri.starts_with("https://")
+}
+
 #[derive(Debug, Clone)]
 pub struct MediaSource {
     pub base: crate::core::Base,
@@ -20,6 +154,10 @@ pub struct MediaSource {
     /// Per-kind stream choice. Unspecified kinds pick the demuxer default
     /// (first stream of that kind).
     pub stream_selection: StreamSelection,
+    /// Transport options (auth headers, timeouts, reconnect, cache). Local
+    /// files need none; `Default` keeps that behavior. Boxed so `MediaSource`
+    /// stays small for the control-channel enums that carry it.
+    pub options: Box<SourceOptions>,
 }
 
 impl MediaSource {
@@ -28,6 +166,7 @@ impl MediaSource {
             base: crate::core::Base::new(),
             uri: uri.into(),
             stream_selection: StreamSelection::default(),
+            options: Box::new(SourceOptions::default()),
         }
     }
 
@@ -39,8 +178,18 @@ impl MediaSource {
         self
     }
 
+    /// Attaches transport options for a remote/streaming source.
+    pub fn with_options(mut self, options: SourceOptions) -> Self {
+        self.options = Box::new(options);
+        self
+    }
+
     pub fn stream_selection(&self) -> StreamSelection {
         self.stream_selection
+    }
+
+    pub fn options(&self) -> &SourceOptions {
+        &self.options
     }
 }
 
@@ -99,6 +248,12 @@ pub trait PacketSink: Send + Sync {
 pub enum DemuxControl {
     Load {
         source: MediaSource,
+        /// Open-cancel token shared with the runtime: the runtime flips it
+        /// when this load is superseded by a newer load, a stop, or a
+        /// shutdown. The demuxer's FFmpeg interrupt callback polls it so a
+        /// stalled network open/read aborts promptly instead of wedging the
+        /// worker thread until its timeout fires.
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     },
     Play,
     Pause,

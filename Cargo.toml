@@ -15,7 +15,8 @@ default = []
 ffmpeg = ["dep:ffmpeg-next", "dep:image"]
 vulkan = ["dep:ash", "dep:gpu-allocator", "dep:winit", "dep:raw-window-handle"]
 audio = ["dep:cpal", "dep:ringbuf"]
-full-stack = ["ffmpeg", "vulkan", "audio"]
+http-cache = ["ffmpeg", "dep:ureq", "dep:sha2"]
+full-stack = ["ffmpeg", "vulkan", "audio", "http-cache"]
 
 [dependencies]
 anyhow = "1.0"
@@ -32,6 +33,8 @@ winit = { version = "0.30", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
 cpal = { version = "0.15", optional = true }
 ringbuf = { version = "0.4", optional = true }
+ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
+sha2 = { version = "0.10", optional = true }
 
 [build-dependencies]
 naga = { version = "22", default-features = false, features = ["wgsl-in", "spv-out"] }
