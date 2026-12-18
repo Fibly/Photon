@@ -25,7 +25,7 @@ pub(crate) use ffmpeg_backend::build_protocol_dictionary;
 ///
 /// Header values never appear in `Debug` output (which is where log lines and
 /// error reports take their text), and query strings of remote URIs are
-/// stripped by [`sanitize_source_uri`] before they reach event payloads or
+/// stripped by `sanitize_source_uri` before they reach event payloads or
 /// error messages.
 #[derive(Clone, Default)]
 pub struct SourceOptions {
@@ -137,12 +137,14 @@ impl fmt::Debug for SourceOptions {
 
 /// Strips query strings and fragments from a remote URI so tokens never land
 /// in logs, event payloads, or cache metadata.
+#[cfg(feature = "ffmpeg")]
 pub(crate) fn sanitize_source_uri(uri: &str) -> String {
     let sanitized = uri.split(['?', '#']).next().unwrap_or(uri);
     sanitized.to_string()
 }
 
 /// True when a URI is an HTTP(S) remote source.
+#[cfg(feature = "ffmpeg")]
 pub(crate) fn is_remote_uri(uri: &str) -> bool {
     uri.starts_with("http://") || uri.starts_with("https://")
 }

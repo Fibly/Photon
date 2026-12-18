@@ -1424,12 +1424,12 @@ impl EngineControl {
         // rejected; `play` first moves it to `Playing` so the seek below is
         // valid regardless of whether playback was active. The seek's epoch
         // filtering drops the brief burst of start-of-stream packets.
-        self.load(source)?;
-        self.play()?;
         self.send_event(PlaybackEvent::VariantSwitched {
             from: info.active_variant,
             to: index,
         });
+        self.load(source)?;
+        self.play()?;
         self.seek(position, was_playing)?;
         Ok(())
     }
@@ -1519,12 +1519,15 @@ impl EngineControl {
         // machine out of `Loading` so the seek below is valid regardless of
         // whether playback was active, and the seek's epoch filtering drops
         // the brief burst of start-of-stream packets.
-        self.load(source)?;
-        self.play()?;
+        // Emit before reloading: the demuxer publishes the reloaded source's
+        // SourceInfo as soon as it handles Load, so emitting afterwards would
+        // let it race ahead of TracksSwitched and break the documented order.
         self.send_event(PlaybackEvent::TracksSwitched {
             from: current.stream_selection,
             to: merged,
         });
+        self.load(source)?;
+        self.play()?;
         self.seek(position, was_playing)?;
         Ok(())
     }
