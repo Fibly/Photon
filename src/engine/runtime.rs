@@ -210,11 +210,8 @@ impl PipelineBackends {
         clock: Arc<MasterClock>,
         output_config: CpalAudioOutputConfig,
     ) -> Result<Self> {
-        let audio_sink = CpalAudioOutputSink::new_on_device(device_name, clock, output_config)?;
-        // Decode/resample audio to the device configuration so the sink never
-        // rejects chunks on rate or channel mismatch.
-        let (device_rate, device_channels) =
-            crate::audio::output_stream_config_for_device(device_name)?;
+        let (audio_sink, device_rate, device_channels) =
+            CpalAudioOutputSink::open(device_name, clock, output_config)?;
         let parameters_slot = crate::codec_parameters::ParametersSlot::new();
         Ok(Self {
             demuxer: Box::new(FfmpegDemuxer::new(crate::demuxer::FfmpegDemuxerConfig {

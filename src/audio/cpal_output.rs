@@ -188,6 +188,16 @@ impl CpalAudioOutputSink {
         clock: Arc<MasterClock>,
         config: CpalAudioOutputConfig,
     ) -> Result<Self> {
+        Self::open(device_name, clock, config).map(|(sink, _, _)| sink)
+    }
+
+    /// Resolve the endpoint once. The decoder must use the same format
+    /// as the callback even if the OS switches devices during startup.
+    pub(crate) fn open(
+        device_name: Option<&str>,
+        clock: Arc<MasterClock>,
+        config: CpalAudioOutputConfig,
+    ) -> Result<(Self, u32, u16)> {
         config.validate()?;
 
         let volume = Arc::new(AtomicU32::new(1.0_f32.to_bits()));
@@ -197,6 +207,7 @@ impl CpalAudioOutputSink {
         let worker_device = device_name.map(str::to_string);
 
         let (command_tx, command_rx) = bounded(config.command_capacity);
+        let (ready, format) = bounded(1);
         let worker = thread::Builder::new()
             .name("cpal-audio-output-worker".to_string())
             .spawn(move || {
@@ -207,6 +218,7 @@ impl CpalAudioOutputSink {
                     worker_volume,
                     worker_muted,
                     worker_device,
+                    ready,
                 )
             })
             .map_err(|err| EngineError::ThreadSpawn {
@@ -214,13 +226,20 @@ impl CpalAudioOutputSink {
                 reason: err.to_string(),
             })?;
 
-        Ok(Self {
+        let Ok((rate, channels)) = format.recv() else {
+            return Err(worker.join().ok().and_then(Result::err).unwrap_or_else(|| EngineError::Backend {
+                component: "cpal-audio-output",
+                message: "audio worker stopped before reporting its format".into(),
+            }));
+        };
+        let sink = Self {
             command_tx,
             needs_flush: false,
             worker: Some(worker),
             volume,
             muted,
-        })
+        };
+        Ok((sink, rate, channels))
     }
 
     /// Sets output gain; clamped to `[0.0, 1.0]`.
@@ -355,6 +374,7 @@ fn run_cpal_audio_output_worker(
     volume: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
     device_name: Option<String>,
+    ready: Sender<(u32, u16)>,
 ) -> Result<()> {
     let device = resolve_output_device(device_name.as_deref())?;
     let supported_config = device
@@ -375,6 +395,7 @@ fn run_cpal_audio_output_worker(
     }
 
     let stream_config: cpal::StreamConfig = supported_config.into();
+    let _ = ready.send((stream_config.sample_rate.0, stream_config.channels));
     let bridge = AudioClockBridge::new(
         clock,
         AudioClockConfig::from_stream_config(&stream_config, config.queue_capacity),
