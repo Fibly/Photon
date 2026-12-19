@@ -854,6 +854,14 @@ fn apply_control(
             }
             Ok(false)
         }
+        DemuxControl::PrimeVideo => {
+            // Start at the first packet. Seeking here would discard useful
+            // decoder state and may skip a keyframe before timestamp zero.
+            if active_input.is_some() && !*playing && !*hold_packets {
+                *seek_target = Some(MediaTime::ZERO);
+            }
+            Ok(false)
+        }
         DemuxControl::Play => {
             *playing = true;
             Ok(false)

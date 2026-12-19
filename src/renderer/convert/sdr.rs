@@ -9,6 +9,9 @@ use crate::{
 use rayon::prelude::*;
 use std::sync::LazyLock;
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
+
 // Match Photon's worker cap, but keep the workers across frames.
 static WORKERS: LazyLock<Option<rayon::ThreadPool>> = LazyLock::new(|| {
     let threads = std::thread::available_parallelism().ok()?.get().min(8);
@@ -40,13 +43,42 @@ fn half(a: u8, b: u8) -> u8 {
 
 // Resolve Photon's Q16 coefficients once per frame, outside the pixel loop.
 // Coefficient names give the output channel and its input, e.g. rv = red from V.
-fn color_matrix(frame: &RenderFrame) -> impl Fn(u8, u8, u8) -> [u8; 4] {
-    let (bias, gain) = match frame.color_range {
-        ColorRange::Limited => (16, 76_310),
-        ColorRange::Full => (0, 65_536),
-    };
-    let (rv, gu, gv, bu) = super::coefficients(frame.color_space, frame.color_range);
-    move |y: u8, u: u8, v: u8| {
+struct Matrix {
+    bias: i32,
+    gain: i32,
+    rv: i32,
+    gu: i32,
+    gv: i32,
+    bu: i32,
+}
+
+impl Matrix {
+    fn for_frame(frame: &RenderFrame) -> Self {
+        let (bias, gain) = match frame.color_range {
+            ColorRange::Limited => (16, 76_310),
+            ColorRange::Full => (0, 65_536),
+        };
+        let (rv, gu, gv, bu) = super::coefficients(frame.color_space, frame.color_range);
+        Self {
+            bias,
+            gain,
+            rv,
+            gu,
+            gv,
+            bu,
+        }
+    }
+
+    #[inline]
+    fn pixel(&self, y: u8, u: u8, v: u8) -> [u8; 4] {
+        let Self {
+            bias,
+            gain,
+            rv,
+            gu,
+            gv,
+            bu,
+        } = *self;
         let luma = (i32::from(y) - bias) * gain + 32_768;
         let u = i32::from(u) - 128;
         let v = i32::from(v) - 128;
@@ -101,7 +133,9 @@ pub(super) fn convert(frame: &RenderFrame, width: u32, height: u32, rgba: &mut [
         return None;
     }
 
-    let pixel = color_matrix(frame);
+    let matrix = Matrix::for_frame(frame);
+    #[cfg(target_arch = "x86_64")]
+    let vectorized = std::is_x86_feature_detected!("avx2");
     let workers = WORKERS.as_ref()?;
     let pitch = output.0.checked_mul(4)?;
     debug_assert_eq!(rgba.len(), pitch * output.1);
@@ -112,8 +146,17 @@ pub(super) fn convert(frame: &RenderFrame, width: u32, height: u32, rgba: &mut [
                 let luma = row(y, 2 * r, source_width);
                 let u_row = row(u, r, chroma_width);
                 let v_row = row(v, r, chroma_width);
-                for (x, out) in dst.chunks_exact_mut(4).enumerate() {
-                    out.copy_from_slice(&pixel(luma[2 * x], u_row[x], v_row[x]));
+                #[cfg(target_arch = "x86_64")]
+                let start = if vectorized {
+                    // SAFETY: checked once per frame before dispatching the rows.
+                    unsafe { avx2::half_size(&matrix, dst, luma, u_row, v_row) }
+                } else {
+                    0
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let start = 0;
+                for (x, out) in dst.chunks_exact_mut(4).enumerate().skip(start) {
+                    out.copy_from_slice(&matrix.pixel(luma[2 * x], u_row[x], v_row[x]));
                 }
                 return;
             }
@@ -125,11 +168,29 @@ pub(super) fn convert(frame: &RenderFrame, width: u32, height: u32, rgba: &mut [
             let v_top = row(v, top, chroma_width);
             let u_bottom = row(u, bottom, chroma_width);
             let v_bottom = row(v, bottom, chroma_width);
-            for (x, pair) in dst.chunks_exact_mut(8).enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            let start = if vectorized {
+                // SAFETY: checked once per frame before dispatching the rows.
+                unsafe {
+                    avx2::native(
+                        &matrix,
+                        dst,
+                        luma,
+                        (u_top, v_top),
+                        (u_bottom, v_bottom),
+                        r % 2 == 1,
+                    )
+                }
+            } else {
+                0
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let start = 0;
+            for (x, pair) in dst.chunks_exact_mut(8).enumerate().skip(start) {
                 let (u0, u1) = chroma_pair(u_top, u_bottom, x, r % 2 == 1);
                 let (v0, v1) = chroma_pair(v_top, v_bottom, x, r % 2 == 1);
-                pair[..4].copy_from_slice(&pixel(luma[2 * x], u0, v0));
-                pair[4..].copy_from_slice(&pixel(luma[2 * x + 1], u1, v1));
+                pair[..4].copy_from_slice(&matrix.pixel(luma[2 * x], u0, v0));
+                pair[4..].copy_from_slice(&matrix.pixel(luma[2 * x + 1], u1, v1));
             }
         });
     });
@@ -194,7 +255,14 @@ mod tests {
 
     #[test]
     fn matches_photon_including_edges_padding_and_clipping() {
-        for (w, h, pad) in [(2, 2, 0), (38, 26, 7), (128, 64, 0)] {
+        for (w, h, pad) in [
+            (2, 2, 0),
+            (16, 8, 7),
+            (18, 6, 0),
+            (30, 12, 1),
+            (38, 26, 7),
+            (128, 64, 0),
+        ] {
             let mut f = sample(w, h, pad);
             for space in [ColorSpace::Bt601, ColorSpace::Bt709, ColorSpace::Bt2020] {
                 f.color_space = space;
@@ -229,6 +297,23 @@ mod tests {
     }
 
     #[test]
+    fn recycled_buffer_is_overwritten_and_wrong_sizes_are_ignored() {
+        let mut converter = reference(128, 64);
+        let mut f = sample(128, 64, 3);
+        let mut pixels = converter.convert_owned(&f).unwrap();
+        let ptr = pixels.as_ptr();
+        pixels.fill(42);
+        converter.recycle_buffer(pixels);
+        f.color_range = ColorRange::Full;
+        let second = converter.convert_owned(&f).unwrap();
+        assert_eq!(ptr, second.as_ptr());
+        assert_eq!(second, reference(128, 64).convert_scaled(&f).unwrap());
+
+        converter.recycle_buffer(vec![0; 4]);
+        assert_eq!(converter.convert_owned(&f).unwrap(), second);
+    }
+
+    #[test]
     fn delegates_other_grids_hdr_and_invalid_planes() {
         let mut f = sample(64, 32, 0);
         assert!(fast(&f, 48, 24).is_none());
@@ -258,22 +343,30 @@ mod tests {
             let mut photon = reference(x, y);
             let mut optimized = reference(x, y);
             assert!(optimized.convert_owned(&f).unwrap() == photon.convert_scaled(&f).unwrap());
-            let mut times = [Vec::new(), Vec::new()];
+            let mut reused = reference(x, y);
+            let mut times = [Vec::new(), Vec::new(), Vec::new()];
             for round in 0..110 {
-                for which in [round % 2, 1 - round % 2] {
+                for offset in 0..3 {
+                    let which = (round + offset) % 3;
                     let start = std::time::Instant::now();
-                    let pixels = if which == 0 {
-                        photon.convert_scaled(&f).unwrap().to_vec()
-                    } else {
-                        optimized.convert_owned(&f).unwrap()
+                    let pixels = match which {
+                        0 => photon.convert_scaled(&f).unwrap().to_vec(),
+                        1 => optimized.convert_owned(&f).unwrap(),
+                        _ => reused.convert_owned(&f).unwrap(),
                     };
                     std::hint::black_box(&pixels);
+                    if which == 2 {
+                        reused.recycle_buffer(pixels);
+                    }
                     if round >= 10 {
                         times[which].push(start.elapsed());
                     }
                 }
             }
-            for (name, mut samples) in ["Generic + copy", "Owned"].into_iter().zip(times) {
+            for (name, mut samples) in ["Generic + copy", "Owned", "Recycled"]
+                .into_iter()
+                .zip(times)
+            {
                 samples.sort_unstable();
                 eprintln!(
                     "{w}x{h} {name} median {:?} p95 {:?}",

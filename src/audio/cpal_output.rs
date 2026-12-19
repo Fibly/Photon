@@ -163,6 +163,9 @@ enum OutputCommand {
 
 pub struct CpalAudioOutputSink {
     command_tx: Sender<OutputCommand>,
+    // Only this sink can submit audio. A fresh or synchronously flushed
+    // output cannot have stale samples waiting for the next device callback.
+    needs_flush: bool,
     worker: Option<JoinHandle<Result<()>>>,
     volume: Arc<AtomicU32>,
     muted: Arc<AtomicBool>,
@@ -213,6 +216,7 @@ impl CpalAudioOutputSink {
 
         Ok(Self {
             command_tx,
+            needs_flush: false,
             worker: Some(worker),
             volume,
             muted,
@@ -230,7 +234,7 @@ impl CpalAudioOutputSink {
         self.muted.store(muted, Ordering::Release);
     }
 
-    fn push_chunk(&self, chunk: QueuedAudioChunk) -> Result<()> {
+    fn push_chunk(&mut self, chunk: QueuedAudioChunk) -> Result<()> {
         // The decoder can produce audio faster than the device consumes it.
         // When the ring is full, wait for the callback to drain a slot instead
         // of treating backpressure as a fatal error (which would kill the audio
@@ -247,7 +251,7 @@ impl CpalAudioOutputSink {
 
     /// Single push attempt: returns `QueueFull` immediately when the ring has
     /// no free slot, so callers can stay responsive to controls while waiting.
-    fn try_push_chunk(&self, chunk: QueuedAudioChunk) -> Result<()> {
+    fn try_push_chunk(&mut self, chunk: QueuedAudioChunk) -> Result<()> {
         let (reply_tx, reply_rx) = bounded(1);
         self.command_tx
             .send(OutputCommand::Push {
@@ -262,10 +266,15 @@ impl CpalAudioOutputSink {
             .recv()
             .map_err(|_| EngineError::ChannelDisconnected {
                 channel: "cpal output response channel",
-            })?
+            })??;
+        self.needs_flush = true;
+        Ok(())
     }
 
-    fn flush_output(&self) -> Result<()> {
+    fn flush_output(&mut self) -> Result<()> {
+        if !self.needs_flush {
+            return Ok(());
+        }
         let (reply_tx, reply_rx) = bounded(1);
         self.command_tx
             .send(OutputCommand::Flush { reply: reply_tx })
@@ -277,7 +286,9 @@ impl CpalAudioOutputSink {
             .recv()
             .map_err(|_| EngineError::ChannelDisconnected {
                 channel: "cpal output response channel",
-            })?
+            })??;
+        self.needs_flush = false;
+        Ok(())
     }
 }
 
@@ -449,7 +460,37 @@ mod tests {
         atomic::{AtomicBool, AtomicU32, Ordering},
     };
 
-    use super::apply_output_gain;
+    use super::{CpalAudioOutputSink, OutputCommand, QueuedAudioChunk, apply_output_gain};
+
+    #[test]
+    fn only_accepted_audio_requires_a_device_flush() {
+        let (command_tx, commands) = crossbeam_channel::bounded(1);
+        let mut sink = CpalAudioOutputSink {
+            command_tx,
+            needs_flush: false,
+            worker: None,
+            volume: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            muted: Arc::new(AtomicBool::new(false)),
+        };
+        let worker = std::thread::spawn(move || {
+            let OutputCommand::Push { reply, .. } = commands.recv().unwrap() else {
+                panic!("flushed before the first sample");
+            };
+            reply.send(Ok(())).unwrap();
+            let OutputCommand::Flush { reply } = commands.recv().unwrap() else {
+                panic!("missing flush after push");
+            };
+            reply.send(Ok(())).unwrap();
+        });
+        sink.flush_output().unwrap();
+        let chunk = QueuedAudioChunk::from_interleaved_f32(
+            crate::core::MediaTime::ZERO, 48_000, 2, vec![0.0; 4],
+        ).unwrap();
+        sink.try_push_chunk(chunk).unwrap();
+        sink.flush_output().unwrap();
+        worker.join().unwrap();
+        sink.flush_output().unwrap();
+    }
 
     #[test]
     fn gain_scales_and_mutes() {

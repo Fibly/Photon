@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
+use crossbeam_channel::Receiver;
 
 #[cfg(feature = "vulkan")]
 mod vulkan_backend;
@@ -107,26 +107,42 @@ pub fn run_renderer_loop(
     mut renderer: Box<dyn VideoRenderer>,
     frame_rx: Receiver<RenderFrame>,
     control_rx: Receiver<RendererControl>,
-    idle_wait: Duration,
+    _idle_wait: Duration,
 ) -> Result<()> {
     loop {
-        match control_rx.try_recv() {
-            Ok(RendererControl::Shutdown) => return Ok(()),
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                return Err(EngineError::ChannelDisconnected {
+        crossbeam_channel::select_biased! {
+            recv(control_rx) -> control => match control {
+                Ok(RendererControl::Shutdown) => return Ok(()),
+                Err(_) => return Err(EngineError::ChannelDisconnected {
                     channel: "renderer control channel",
-                });
-            }
-        }
-
-        match frame_rx.recv_timeout(idle_wait) {
-            Ok(frame) => {
+                }),
+            },
+            recv(frame_rx) -> frame => {
+                let Ok(frame) = frame else { return Ok(()) };
                 renderer.upload_frame(frame)?;
                 renderer.draw()?;
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_without_a_frame_ignores_the_legacy_idle_timeout() {
+        let (_frames, video) = crossbeam_channel::bounded(1);
+        let (controls, commands) = crossbeam_channel::bounded(1);
+        let (done, completion) = crossbeam_channel::bounded(1);
+        let worker = std::thread::spawn(move || {
+            let result = run_renderer_loop(
+                Box::new(NullRenderer), video, commands, Duration::from_secs(30),
+            );
+            done.send(result).unwrap();
+        });
+        controls.send(RendererControl::Shutdown).unwrap();
+        completion.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        worker.join().unwrap();
     }
 }
