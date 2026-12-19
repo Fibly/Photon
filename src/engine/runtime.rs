@@ -105,6 +105,7 @@ pub struct RuntimeConfig {
     pub demux_packet_capacity: usize,
     pub control_capacity: usize,
     pub engine_tick_wait: Duration,
+    /// Retained for compatibility. The renderer blocks on frames and controls.
     pub renderer_idle_wait: Duration,
     pub audio_sink_idle_wait: Duration,
     /// Gap without frame production (while playing, before end-of-stream)
@@ -631,16 +632,13 @@ impl EngineRuntime {
                             let _ =
                                 buffer_events.send(PlaybackEvent::Buffering { buffering: false });
                         }
-                        thread::sleep(delay.min(engine_tick_wait));
+                        engine.wait_for_command(Some(delay.min(engine_tick_wait)));
                     }
-                    EngineTick::Wait(delay) => thread::sleep(delay.min(engine_tick_wait)),
-                    EngineTick::Idle => {
-                        // Nothing is playing and no command changed state, so
-                        // there is no work to do. Sleep instead of immediately
-                        // re-ticking, otherwise the engine worker busy-spins on
-                        // the empty command channel and pegs a CPU core.
-                        thread::sleep(engine_tick_wait);
-                    }
+                    // The frame receive already waited for this interval.
+                    EngineTick::Wait(_) => {}
+                    // Only a command can restart a stopped or paused engine.
+                    // A paused seek with a frame to prime uses the video path.
+                    EngineTick::Idle => engine.wait_for_command(None),
                     EngineTick::StateChanged { to, .. } => {
                         // Any transition into Playing resets the stall timer.
                         if to == PlaybackState::Playing {

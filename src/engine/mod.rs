@@ -9,11 +9,10 @@ pub(crate) use subtitle_scheduler::{
 
 use std::{
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError, bounded};
+use crossbeam_channel::{Receiver, Select, Sender, TryRecvError, bounded};
 
 use crate::{
     clock::{FrameSyncAction, MasterClock},
@@ -192,10 +191,13 @@ impl PlaybackEngine {
             return Ok(EngineTick::ShutdownRequested);
         }
 
-        if let Some(state_change) = self.drain_commands()? {
-            if self.shutdown_requested {
-                return Ok(EngineTick::ShutdownRequested);
-            }
+        let state_change = self.drain_commands()?;
+        // Shutdown sets a flag without changing playback state. Check it
+        // even when the drained batch contained no state transition.
+        if self.shutdown_requested {
+            return Ok(EngineTick::ShutdownRequested);
+        }
+        if let Some(state_change) = state_change {
             return Ok(state_change);
         }
 
@@ -207,9 +209,7 @@ impl PlaybackEngine {
                 // channel, so it answers the flush `EngineRuntime::seek`
                 // blocks on, and pre-seek frames queued ahead of post-seek
                 // ones are dropped by the settle/clock filters afterwards.
-                // Yield instead of hot-spinning until the follow-up state
-                // command lands.
-                thread::sleep(Duration::from_millis(1));
+                // The runtime waits for the follow-up command on Idle.
                 return Ok(EngineTick::Idle);
             }
             // Paused scrubbing: a seek leaves the engine paused with an
@@ -223,6 +223,18 @@ impl PlaybackEngine {
         }
 
         self.drive_video_flow(max_wait, false)
+    }
+
+    /// Wait without consuming the next command. The next tick still drains
+    /// the queue in order, including any load, seek or shutdown request.
+    fn wait_for_command(&self, timeout: Option<Duration>) {
+        let mut wait = Select::new();
+        wait.recv(&self.channels.command_rx);
+        if let Some(timeout) = timeout {
+            let _ = wait.ready_timeout(timeout);
+        } else {
+            wait.ready();
+        }
     }
 
     fn drain_commands(&mut self) -> Result<Option<EngineTick>> {
@@ -301,14 +313,28 @@ impl PlaybackEngine {
 
     fn drive_video_flow(&mut self, max_wait: Duration, priming: bool) -> Result<EngineTick> {
         if self.pending_video.is_none() {
-            match self.channels.decoded_video_rx.recv_timeout(max_wait) {
-                Ok(frame) => self.pending_video = Some(frame),
-                Err(RecvTimeoutError::Timeout) => return Ok(EngineTick::Wait(max_wait)),
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(EngineError::ChannelDisconnected {
-                        channel: "decoder -> engine video channel",
+            // A command must also wake a player waiting for the next frame,
+            // including audio-only playback where no video frame will arrive.
+            crossbeam_channel::select_biased! {
+                recv(self.channels.command_rx) -> command => {
+                    let from = self.state;
+                    self.apply_command(command.map_err(|_| EngineError::ChannelDisconnected {
+                        channel: "engine command channel",
+                    })?)?;
+                    return Ok(if self.shutdown_requested {
+                        EngineTick::ShutdownRequested
+                    } else if from != self.state {
+                        EngineTick::StateChanged { from, to: self.state }
+                    } else {
+                        EngineTick::Wait(Duration::ZERO)
                     });
                 }
+                recv(self.channels.decoded_video_rx) -> frame => {
+                    self.pending_video = Some(frame.map_err(|_| EngineError::ChannelDisconnected {
+                        channel: "decoder -> engine video channel",
+                    })?);
+                }
+                default(max_wait) => return Ok(EngineTick::Wait(max_wait)),
             }
         }
 
@@ -409,5 +435,35 @@ impl PlaybackEngine {
                 Ok(EngineTick::FrameDropped { pts, late_by })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use crate::clock::ClockConfig;
+    use std::thread;
+
+    #[test]
+    fn a_command_interrupts_a_video_wait() {
+        let clock = Arc::new(MasterClock::new(MediaTime::ZERO, ClockConfig::default()));
+        let (input, channels, _output) = build_pipeline_channels(1, 1, 1);
+        let mut engine = PlaybackEngine::new(clock, channels);
+        // Keep the video sender connected without providing any frames.
+        input.command_tx.send(EngineCommand::Shutdown).unwrap();
+        let tick = engine.drive_video_flow(Duration::from_secs(1), false).unwrap();
+        assert_eq!(tick, EngineTick::ShutdownRequested);
+    }
+
+    #[test]
+    fn a_queued_command_survives_an_idle_wait() {
+        let clock = Arc::new(MasterClock::new(MediaTime::ZERO, ClockConfig::default()));
+        let (input, channels, _output) = build_pipeline_channels(1, 1, 1);
+        let mut engine = PlaybackEngine::new(clock, channels);
+        let tx = input.command_tx.clone();
+        let sender = thread::spawn(move || tx.send(EngineCommand::Shutdown));
+        engine.wait_for_command(Some(Duration::from_secs(1)));
+        sender.join().unwrap().unwrap();
+        assert_eq!(engine.tick(Duration::ZERO).unwrap(), EngineTick::ShutdownRequested);
     }
 }
