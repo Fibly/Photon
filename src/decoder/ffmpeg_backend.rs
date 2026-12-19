@@ -793,13 +793,20 @@ impl VideoStreamDecoderState {
         };
 
         let mut context = context;
-        // libavcodec defaults `thread_count` to 1, which makes 1080p HEVC
-        // decode far slower than real time. 0 selects auto (one worker per
-        // core); leave `thread_type` at its default of slice+frame.
+        // Frame threading buffers roughly one picture per worker. On many-core
+        // machines auto can delay the first picture by many frames. Limit
+        // HD H.264 to four workers. Keep auto for larger frames and other codecs.
+        let h264 = context.id() == ffmpeg::codec::Id::H264;
         // SAFETY: `context` owns a valid `AVCodecContext` and we only change
         // an option field before the decoder is opened.
         unsafe {
-            (*context.as_mut_ptr()).thread_count = 0;
+            let codec = &mut *context.as_mut_ptr();
+            let pixels = i64::from(codec.width) * i64::from(codec.height);
+            codec.thread_count = if h264 && (1..=1920 * 1080).contains(&pixels) {
+                thread::available_parallelism().map_or(0, |cores| cores.get().min(4) as i32)
+            } else {
+                0
+            };
         }
 
         let mut decoder = context.decoder().video().map_err(|err| {
