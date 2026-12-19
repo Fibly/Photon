@@ -852,6 +852,14 @@ impl EngineRuntime {
         self.control.load(source)
     }
 
+    /// Queue the first picture of a freshly loaded, zero-based video.
+    /// Call after receiving source info and before play. The normal playback
+    /// clock and audio stay paused until the caller starts playback.
+    pub fn prime_video(&self) -> Result<()> {
+        self.control.dispatch_engine_command(EngineCommand::PrimeVideo)?;
+        self.control.send_demux(DemuxControl::PrimeVideo)
+    }
+
     /// Starts or resumes playback.
     pub fn play(&self) -> Result<()> {
         self.control.play()

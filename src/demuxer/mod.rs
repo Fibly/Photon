@@ -257,6 +257,8 @@ pub enum DemuxControl {
         /// worker thread until its timeout fires.
         cancel: Arc<std::sync::atomic::AtomicBool>,
     },
+    /// Read the initial video decoding lead from the current position.
+    PrimeVideo,
     Play,
     Pause,
     /// `epoch` is the seek generation: the demuxer stamps every packet it

@@ -268,6 +268,14 @@ impl PlaybackEngine {
                 self.clock.seek(MediaTime::ZERO);
                 self.clock.pause();
             }
+            EngineCommand::PrimeVideo => {
+                // Load has already anchored the clock at zero and flushed the
+                // decoders. Reuse the paused seek path for a single picture.
+                self.seek_settle = Some(SeekSettle {
+                    target: MediaTime::ZERO,
+                    deadline: Instant::now() + SEEK_SETTLE_WINDOW,
+                });
+            }
             EngineCommand::Play => self.clock.resume(),
             EngineCommand::Pause => self.clock.pause(),
             EngineCommand::Seek { target } => {

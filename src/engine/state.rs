@@ -36,6 +36,7 @@ impl PlaybackState {
         let next = match (self, command) {
             (Self::Idle, EngineCommand::Stop) => Self::Idle,
 
+            (Self::Loading, EngineCommand::PrimeVideo) => Self::Paused,
             (Self::Loading, EngineCommand::Play) => Self::Playing,
             (Self::Loading, EngineCommand::Stop) => Self::Idle,
 
@@ -69,6 +70,8 @@ impl PlaybackState {
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
     Load { source: MediaSource },
+    /// Prepare the first picture without starting the clock.
+    PrimeVideo,
     Play,
     Pause,
     Seek { target: MediaTime },
@@ -80,11 +83,29 @@ impl EngineCommand {
     pub fn name(&self) -> &'static str {
         match self {
             Self::Load { .. } => "Load",
+            Self::PrimeVideo => "PrimeVideo",
             Self::Play => "Play",
             Self::Pause => "Pause",
             Self::Seek { .. } => "Seek",
             Self::Stop => "Stop",
             Self::Shutdown => "Shutdown",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EngineCommand, PlaybackState};
+
+    #[test]
+    fn prime_only_applies_to_a_fresh_load() {
+        let prime = EngineCommand::PrimeVideo;
+        let paused = PlaybackState::Loading.transition(&prime).unwrap();
+        assert_eq!(paused, PlaybackState::Paused);
+        assert!(paused.transition(&prime).is_err());
+        let playing = paused.transition(&EngineCommand::Play).unwrap();
+        assert_eq!(playing, PlaybackState::Playing);
+        assert!(playing.transition(&prime).is_err());
+        assert!(PlaybackState::Idle.transition(&prime).is_err());
     }
 }
