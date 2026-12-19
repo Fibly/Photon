@@ -12,6 +12,10 @@ use crate::clock::{AudioClockIngress, QueuedAudioChunk};
 
 #[cfg(feature = "audio")]
 mod cpal_output;
+#[cfg(feature = "audio")]
+pub(crate) mod monitor;
+#[cfg(feature = "audio")]
+pub use monitor::OutputMonitor;
 
 #[cfg(feature = "audio")]
 pub use cpal_output::{

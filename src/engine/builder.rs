@@ -21,6 +21,8 @@ pub struct EngineBuilder {
     cpal_audio_output: Option<CpalAudioOutputConfig>,
     #[cfg(all(feature = "ffmpeg", feature = "audio"))]
     cpal_audio_device: Option<String>,
+    #[cfg(all(feature = "ffmpeg", feature = "audio"))]
+    monitor: Option<crate::audio::monitor::OutputWriter>,
 }
 
 impl Default for EngineBuilder {
@@ -35,6 +37,8 @@ impl Default for EngineBuilder {
             cpal_audio_output: None,
             #[cfg(all(feature = "ffmpeg", feature = "audio"))]
             cpal_audio_device: None,
+            #[cfg(all(feature = "ffmpeg", feature = "audio"))]
+            monitor: None,
         }
     }
 }
@@ -101,14 +105,24 @@ impl EngineBuilder {
         self
     }
 
+    /// Attach an optional sample reader to CPAL output. The reader receives
+    /// samples at the output device rate and starts disabled.
+    #[cfg(all(feature = "ffmpeg", feature = "audio"))]
+    pub fn with_output_monitor(mut self) -> (Self, crate::audio::OutputMonitor) {
+        let (writer, monitor) = crate::audio::OutputMonitor::pair();
+        self.monitor = Some(writer);
+        (self, monitor)
+    }
+
     pub fn build(self) -> Result<EngineRuntime> {
         let clock = Arc::new(MasterClock::new(self.start_pts, self.clock_config));
         #[cfg(all(feature = "ffmpeg", feature = "audio"))]
         let mut backends = if let Some(output_config) = self.cpal_audio_output {
-            PipelineBackends::ffmpeg_with_cpal_audio_output_on_device(
+            PipelineBackends::cpal_backends(
                 self.cpal_audio_device.as_deref(),
                 clock.clone(),
                 output_config,
+                self.monitor,
             )?
         } else {
             self.backends.unwrap_or_else(PipelineBackends::noop)

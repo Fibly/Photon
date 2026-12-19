@@ -330,6 +330,7 @@ impl SelectedStreams {
     fn from_input(input: &ffmpeg::format::context::Input, selection: &StreamSelection) -> Self {
         let available: Vec<(usize, ffmpeg::media::Type)> = input
             .streams()
+            .filter(|stream| !stream.disposition().contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC))
             .map(|stream| (stream.index(), stream.parameters().medium()))
             .filter(|(_, medium)| map_stream_kind(*medium).is_some())
             .collect();
@@ -956,6 +957,10 @@ fn probe_media_info(
     let mut variants: Vec<VariantInfo> = Vec::new();
 
     for stream in input.streams() {
+        // Album covers have a video codec but no playback timeline.
+        if stream.disposition().contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC) {
+            continue;
+        }
         let parameters = stream.parameters();
         let codec_name = parameters.id().name();
         let stream_index = stream.index();

@@ -188,7 +188,7 @@ impl CpalAudioOutputSink {
         clock: Arc<MasterClock>,
         config: CpalAudioOutputConfig,
     ) -> Result<Self> {
-        Self::open(device_name, clock, config).map(|(sink, _, _)| sink)
+        Self::open(device_name, clock, config, None).map(|(sink, _, _)| sink)
     }
 
     /// Resolve the endpoint once. The decoder must use the same format
@@ -197,6 +197,7 @@ impl CpalAudioOutputSink {
         device_name: Option<&str>,
         clock: Arc<MasterClock>,
         config: CpalAudioOutputConfig,
+        monitor: Option<super::monitor::OutputWriter>,
     ) -> Result<(Self, u32, u16)> {
         config.validate()?;
 
@@ -219,6 +220,7 @@ impl CpalAudioOutputSink {
                     worker_muted,
                     worker_device,
                     ready,
+                    monitor,
                 )
             })
             .map_err(|err| EngineError::ThreadSpawn {
@@ -367,6 +369,7 @@ impl Drop for CpalAudioOutputSink {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_cpal_audio_output_worker(
     clock: Arc<MasterClock>,
     config: CpalAudioOutputConfig,
@@ -375,6 +378,7 @@ fn run_cpal_audio_output_worker(
     muted: Arc<AtomicBool>,
     device_name: Option<String>,
     ready: Sender<(u32, u16)>,
+    mut monitor: Option<super::monitor::OutputWriter>,
 ) -> Result<()> {
     let device = resolve_output_device(device_name.as_deref())?;
     let supported_config = device
@@ -395,6 +399,9 @@ fn run_cpal_audio_output_worker(
     }
 
     let stream_config: cpal::StreamConfig = supported_config.into();
+    if let Some(writer) = &monitor {
+        writer.rate.store(stream_config.sample_rate.0, Ordering::Release);
+    }
     let _ = ready.send((stream_config.sample_rate.0, stream_config.channels));
     let bridge = AudioClockBridge::new(
         clock,
@@ -405,12 +412,16 @@ fn run_cpal_audio_output_worker(
     let callback_volume = volume.clone();
     let callback_muted = muted.clone();
 
+    let channels = usize::from(stream_config.channels);
     let stream = device
         .build_output_stream(
             &stream_config,
             move |data: &mut [f32], info| {
                 render_callback(data, info);
                 apply_output_gain(data, &callback_volume, &callback_muted);
+                if let Some(writer) = &mut monitor {
+                    writer.push(data, channels);
+                }
             },
             move |err| {
                 eprintln!("cpal output stream error: {err}");

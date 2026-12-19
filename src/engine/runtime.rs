@@ -210,8 +210,18 @@ impl PipelineBackends {
         clock: Arc<MasterClock>,
         output_config: CpalAudioOutputConfig,
     ) -> Result<Self> {
+        Self::cpal_backends(device_name, clock, output_config, None)
+    }
+
+    #[cfg(all(feature = "ffmpeg", feature = "audio"))]
+    pub(super) fn cpal_backends(
+        device_name: Option<&str>,
+        clock: Arc<MasterClock>,
+        output_config: CpalAudioOutputConfig,
+        monitor: Option<crate::audio::monitor::OutputWriter>,
+    ) -> Result<Self> {
         let (audio_sink, device_rate, device_channels) =
-            CpalAudioOutputSink::open(device_name, clock, output_config)?;
+            CpalAudioOutputSink::open(device_name, clock, output_config, monitor)?;
         let parameters_slot = crate::codec_parameters::ParametersSlot::new();
         Ok(Self {
             demuxer: Box::new(FfmpegDemuxer::new(crate::demuxer::FfmpegDemuxerConfig {
