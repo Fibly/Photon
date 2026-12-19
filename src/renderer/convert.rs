@@ -186,6 +186,15 @@ impl RgbaConverter {
         Ok(std::mem::take(&mut self.buffer))
     }
 
+    /// Return a previously consumed image for use by the next conversion.
+    /// Ignore unrelated sizes and never replace a buffer still owned here.
+    pub fn recycle_buffer(&mut self, pixels: Vec<u8>) {
+        let (width, height) = self.size();
+        if self.buffer.is_empty() && pixels.len() == width as usize * height as usize * 4 {
+            self.buffer = pixels;
+        }
+    }
+
     fn convert_scaled(&mut self, frame: &RenderFrame) -> Result<&[u8]> {
         let display_width = display_width_of(frame);
         let rebuild_scaler = match self.scaler.as_ref() {
