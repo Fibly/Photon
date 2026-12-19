@@ -1195,22 +1195,18 @@ impl EngineControl {
             })
     }
 
-    fn flush_video_decoder(&self) -> Result<()> {
-        let (reply_tx, reply_rx) = bounded(1);
-        self.send_video_decoder(DecoderControl::FlushAndSync { reply_tx })?;
-        wait_for_flush_reply(reply_rx, "video decoder control")
-    }
-
-    fn flush_audio_decoder(&self) -> Result<()> {
-        let (reply_tx, reply_rx) = bounded(1);
-        self.send_audio_decoder(DecoderControl::FlushAndSync { reply_tx })?;
-        wait_for_flush_reply(reply_rx, "audio decoder control")
-    }
-
-    fn flush_subtitle_decoder(&self) -> Result<()> {
-        let (reply_tx, reply_rx) = bounded(1);
-        self.send_subtitle_decoder(DecoderControl::FlushAndSync { reply_tx })?;
-        wait_for_flush_reply(reply_rx, "subtitle decoder control")
+    // Dispatch all three requests before waiting. Each decoder owns its
+    // context, and the demuxer is already stopped or holding packets.
+    fn flush_decoders(&self) -> Result<()> {
+        let (video_tx, video) = bounded(1);
+        let (audio_tx, audio) = bounded(1);
+        let (subtitle_tx, subtitle) = bounded(1);
+        self.send_video_decoder(DecoderControl::FlushAndSync { reply_tx: video_tx })?;
+        self.send_audio_decoder(DecoderControl::FlushAndSync { reply_tx: audio_tx })?;
+        self.send_subtitle_decoder(DecoderControl::FlushAndSync { reply_tx: subtitle_tx })?;
+        wait_for_flush_reply(video, "video decoder control")?;
+        wait_for_flush_reply(audio, "audio decoder control")?;
+        wait_for_flush_reply(subtitle, "subtitle decoder control")
     }
 
     fn flush_audio_sink(&self) -> Result<()> {
@@ -1283,9 +1279,7 @@ impl EngineControl {
         // cues still in flight from the previous source are dropped by the
         // scheduler itself rather than racing this reset.
         self.send_subtitle_scheduler(SchedulerControl::SetSource { source_uri })?;
-        self.flush_video_decoder()?;
-        self.flush_audio_decoder()?;
-        self.flush_subtitle_decoder()?;
+        self.flush_decoders()?;
         self.flush_audio_sink()?;
         // Drain frames of the previous source AFTER the decoder flushes and
         // BEFORE the demuxer is told to load: every stage is idle here, so
@@ -1546,7 +1540,7 @@ impl EngineControl {
         // refilled yet; the Play below re-anchors it at the target.
         self.clock.pause();
         self.flush_demux_dispatch()?;
-        self.flush_video_decoder()?;
+        self.flush_decoders()?;
         // Drain the decoded-video channel now that the decoder contexts are
         // flushed: frames decoded from pre-seek packets that were already
         // queued ahead of the flush would otherwise reach the engine after
@@ -1558,8 +1552,6 @@ impl EngineControl {
         // engine is parked in `Seeking`, which is why `load`'s drain cannot
         // be reused verbatim — it relies on the same idle-pipeline argument.
         self.drain_decoded_video();
-        self.flush_audio_decoder()?;
-        self.flush_subtitle_decoder()?;
         self.flush_audio_sink()?;
         // Re-assert the anchor now that every stale audio sample is gone:
         // until the ring flush reached the callback, it kept re-anchoring
@@ -1598,9 +1590,7 @@ impl EngineControl {
         self.dispatch_engine_command(EngineCommand::Stop)?;
         self.send_demux(DemuxControl::Stop)?;
         self.flush_demux_dispatch()?;
-        self.flush_video_decoder()?;
-        self.flush_audio_decoder()?;
-        self.flush_subtitle_decoder()?;
+        self.flush_decoders()?;
         self.flush_audio_sink()?;
         // Same stale-audio re-anchor hazard as in `seek`.
         self.clock.seek(MediaTime::ZERO);

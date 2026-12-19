@@ -300,7 +300,14 @@ fn poll_control(
     control_rx: &Receiver<DecoderControl>,
     min_seek_epoch: &mut u64,
 ) -> Result<ControlPoll> {
-    match control_rx.try_recv() {
+    handle_stall_control(control_rx.try_recv(), min_seek_epoch)
+}
+
+fn handle_stall_control(
+    command: std::result::Result<DecoderControl, TryRecvError>,
+    min_seek_epoch: &mut u64,
+) -> Result<ControlPoll> {
+    match command {
         Ok(DecoderControl::SetSource { .. }) | Ok(DecoderControl::Flush) => {
             Ok(ControlPoll::Outcome(DecodeOutcome::Flushed))
         }
@@ -332,29 +339,31 @@ fn poll_control(
 /// ring is full), so a blocking send can park this worker indefinitely and
 /// hide the very `FlushAndSync` that `EngineRuntime::seek` blocks on from
 /// the caller's thread. Poll the control channel while waiting for
-/// capacity instead.
+/// capacity instead. Once full, park until either channel becomes ready.
 fn send_frame_with_control<T>(
     control_rx: &Receiver<DecoderControl>,
     min_seek_epoch: &mut u64,
     frame_tx: &Sender<T>,
-    mut frame: T,
+    frame: T,
     output_channel: &'static str,
 ) -> Result<DecodeOutcome> {
+    let disconnected = || EngineError::ChannelDisconnected { channel: output_channel };
+    let frame = match frame_tx.try_send(frame) {
+        Ok(()) => return Ok(DecodeOutcome::Continue),
+        Err(TrySendError::Full(frame)) => frame,
+        Err(TrySendError::Disconnected(_)) => return Err(disconnected()),
+    };
     loop {
-        match frame_tx.try_send(frame) {
-            Ok(()) => return Ok(DecodeOutcome::Continue),
-            Err(TrySendError::Full(returned)) => {
-                frame = returned;
-                match poll_control(control_rx, min_seek_epoch)? {
-                    ControlPoll::Empty => {}
-                    ControlPoll::Outcome(outcome) => return Ok(outcome),
+        crossbeam_channel::select_biased! {
+            recv(control_rx) -> command => {
+                let command = command.map_err(|_| TryRecvError::Disconnected);
+                if let ControlPoll::Outcome(outcome) = handle_stall_control(command, min_seek_epoch)? {
+                    return Ok(outcome);
                 }
-                std::thread::sleep(Duration::from_millis(1));
             }
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(EngineError::ChannelDisconnected {
-                    channel: output_channel,
-                });
+            send(frame_tx, frame) -> result => {
+                result.map_err(|_| disconnected())?;
+                return Ok(DecodeOutcome::Continue);
             }
         }
     }
@@ -2313,6 +2322,23 @@ fn merge_bitmaps(mut bitmaps: Vec<SubtitleBitmap>) -> Option<SubtitleBitmap> {
 mod idle_tests {
     use super::*;
     use crossbeam_channel::bounded;
+
+    #[test]
+    fn flush_interrupts_a_full_frame_queue_without_losing_the_epoch() {
+        let (tx, rx) = bounded(2);
+        let (frames, output) = bounded(1);
+        frames.send(1).unwrap();
+        let (reply_tx, reply_rx) = bounded(1);
+        tx.send(DecoderControl::SetSeekEpoch { epoch: 42 }).unwrap();
+        tx.send(DecoderControl::FlushAndSync { reply_tx }).unwrap();
+        let mut epoch = 0;
+        let outcome = send_frame_with_control(&rx, &mut epoch, &frames, 2, "test").unwrap();
+        assert!(matches!(outcome, DecodeOutcome::Flushed));
+        assert_eq!(epoch, 42);
+        reply_rx.try_recv().unwrap().unwrap();
+        assert_eq!(output.try_recv().unwrap(), 1);
+        assert!(output.is_empty());
+    }
 
     #[test]
     fn control_wakes_an_idle_decoder_without_packets() {
