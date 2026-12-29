@@ -39,6 +39,47 @@ pub enum ColorTransfer {
     Hlg,
 }
 
+/// Peak luminance assumed for HDR sources that carry no mastering metadata,
+/// in cd/m2. Matches the HLG reference display peak and the most common
+/// HDR10 mastering peak.
+pub const DEFAULT_HDR_SOURCE_PEAK_NITS: f64 = 1000.0;
+
+/// HDR mastering metadata decoded from frame side data, in cd/m2.
+///
+/// Populated from the SMPTE ST 2086 (mastering display) and CTA-861.3
+/// (content light level) side data when the source carries it; all fields
+/// are `None` otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HdrMetadata {
+    /// Max content light level (MaxCLL): the brightest single pixel of the
+    /// stream (CTA-861.3 side data).
+    pub max_cll: Option<f64>,
+    /// Max frame-average light level (MaxFALL): the brightest per-frame
+    /// average (CTA-861.3 side data).
+    pub max_fall: Option<f64>,
+    /// Max luminance of the mastering display (SMPTE ST 2086 side data).
+    pub mastering_max_luminance: Option<f64>,
+}
+
+impl HdrMetadata {
+    /// Tone-mapping source peak: the content MaxCLL when available, otherwise
+    /// the mastering display peak, otherwise `fallback`.
+    ///
+    /// MaxCLL is preferred because the BT.2390 EETF is parameterized by the
+    /// brightest signal actually present, which the mastering display peak
+    /// only bounds.
+    pub fn source_peak_or(&self, fallback: f64) -> f64 {
+        self.max_cll
+            .or(self.mastering_max_luminance)
+            .unwrap_or(fallback)
+    }
+
+    /// `true` when any metadata field is present.
+    pub fn is_present(&self) -> bool {
+        self.max_cll.is_some() || self.max_fall.is_some() || self.mastering_max_luminance.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DEFAULT_HDR_SOURCE_PEAK_NITS, HdrMetadata};
@@ -78,46 +119,5 @@ mod tests {
     fn source_peak_honors_custom_fallback() {
         let empty = HdrMetadata::default();
         assert_eq!(empty.source_peak_or(600.0), 600.0);
-    }
-}
-
-/// Peak luminance assumed for HDR sources that carry no mastering metadata,
-/// in cd/m2. Matches the HLG reference display peak and the most common
-/// HDR10 mastering peak.
-pub const DEFAULT_HDR_SOURCE_PEAK_NITS: f64 = 1000.0;
-
-/// HDR mastering metadata decoded from frame side data, in cd/m2.
-///
-/// Populated from the SMPTE ST 2086 (mastering display) and CTA-861.3
-/// (content light level) side data when the source carries it; all fields
-/// are `None` otherwise.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct HdrMetadata {
-    /// Max content light level (MaxCLL): the brightest single pixel of the
-    /// stream (CTA-861.3 side data).
-    pub max_cll: Option<f64>,
-    /// Max frame-average light level (MaxFALL): the brightest per-frame
-    /// average (CTA-861.3 side data).
-    pub max_fall: Option<f64>,
-    /// Max luminance of the mastering display (SMPTE ST 2086 side data).
-    pub mastering_max_luminance: Option<f64>,
-}
-
-impl HdrMetadata {
-    /// Tone-mapping source peak: the content MaxCLL when available, otherwise
-    /// the mastering display peak, otherwise `fallback`.
-    ///
-    /// MaxCLL is preferred because the BT.2390 EETF is parameterized by the
-    /// brightest signal actually present, which the mastering display peak
-    /// only bounds.
-    pub fn source_peak_or(&self, fallback: f64) -> f64 {
-        self.max_cll
-            .or(self.mastering_max_luminance)
-            .unwrap_or(fallback)
-    }
-
-    /// `true` when any metadata field is present.
-    pub fn is_present(&self) -> bool {
-        self.max_cll.is_some() || self.max_fall.is_some() || self.mastering_max_luminance.is_some()
     }
 }
