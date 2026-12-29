@@ -1,10 +1,8 @@
-use std::sync::Arc;
-
 use ash::vk;
 
 use crate::{
     core::{ColorSpace, VideoPixelFormat},
-    decoder::VideoPlanes,
+    decoder::{PlaneBytes, VideoPlanes},
     error::{EngineError, Result},
 };
 
@@ -41,7 +39,7 @@ pub struct PlaneUploadPlan {
 #[derive(Debug, Clone)]
 pub struct PlaneUploadRecord {
     pub plan: PlaneUploadPlan,
-    pub bytes: Arc<[u8]>,
+    pub bytes: PlaneBytes,
     pub staging_offset: vk::DeviceSize,
 }
 
@@ -256,7 +254,7 @@ struct RawPlane {
     plane_index: u8,
     extent: vk::Extent2D,
     stride: usize,
-    bytes: Arc<[u8]>,
+    bytes: PlaneBytes,
 }
 
 fn extract_raw_planes(frame: &RenderFrame) -> Vec<RawPlane> {

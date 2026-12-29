@@ -90,6 +90,13 @@ cargo doc --features full-stack --open
 ## Feature flags
 
 - `ffmpeg`: FFmpeg demux/decode backends
+- `shared-frames`: Enable FFmpeg and retain decoded frame storage through
+  rendering. Each immutable plane keeps the underlying AVFrame alive, so
+  release unused frames promptly. `VideoPlane::bytes` and the Vulkan upload
+  record use `bytes::Bytes` with this feature and `Arc<[u8]>` otherwise.
+  Use `&plane.bytes[..]` for code that works with both representations.
+  Run `cargo test --release --lib --features shared-frames benchmark_plane_handoff -- --ignored --nocapture`
+  to time the handoff of completed frames separately from decoding.
 - `audio`: CPAL + ringbuf audio output path
 - `vulkan`: Vulkan windowed GPU present path (WGSL shader) + renderer scaffolding
 - `full-stack`: `ffmpeg + audio + vulkan`

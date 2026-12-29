@@ -1145,6 +1145,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ash",
+ "bytes",
  "cpal",
  "crossbeam-channel",
  "ffmpeg-next",

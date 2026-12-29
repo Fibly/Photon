@@ -71,16 +71,23 @@ impl SubtitleDecoderWorker for NoopSubtitleDecoder {
     }
 }
 
+/// Immutable pixels. With `shared-frames` a plane can keep the decoder's
+/// original storage alive. Both representations dereference to `[u8]`.
+#[cfg(feature = "shared-frames")]
+pub type PlaneBytes = bytes::Bytes;
+#[cfg(not(feature = "shared-frames"))]
+pub type PlaneBytes = Arc<[u8]>;
+
 #[derive(Debug, Clone)]
 pub struct VideoPlane {
-    pub bytes: Arc<[u8]>,
+    pub bytes: PlaneBytes,
     pub stride: usize,
 }
 
 impl VideoPlane {
     pub fn from_bytes(bytes: Vec<u8>, stride: usize) -> Self {
         Self {
-            bytes: Arc::from(bytes.into_boxed_slice()),
+            bytes: bytes.into(),
             stride,
         }
     }

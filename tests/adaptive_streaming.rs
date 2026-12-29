@@ -376,15 +376,21 @@ fn hls_master_exposes_variants_and_switches_quality() {
         Duration::from_secs(5),
         |event| matches!(event, PlaybackEvent::VariantSwitched { to: 0, .. }),
     );
-    let reloaded = wait_for_source_info(&events, Duration::from_secs(10), |info| {
-        info.active_variant == Some(0)
+    // The demuxer probes asynchronously. A fast flush can finish the seek
+    // before SourceInfo arrives. Require both events for this switch.
+    let mut width = None;
+    let mut seeked = false;
+    wait_for_event(&events, Duration::from_secs(10), |event| {
+        match event {
+            PlaybackEvent::SourceInfo(info) if info.active_variant == Some(0) => {
+                width = Some(info.video.as_ref().expect("selected video").width);
+            }
+            PlaybackEvent::Seeked { .. } => seeked = true,
+            _ => {}
+        }
+        width.is_some() && seeked
     });
-    assert_eq!(reloaded.video.expect("selected video").width, 128);
-    wait_for_event(
-        &events,
-        Duration::from_secs(5),
-        |event| matches!(event, PlaybackEvent::Seeked { .. }),
-    );
+    assert_eq!(width, Some(128));
 
     let frame = wait_for_frame(&frame_rx, 128);
     assert!(

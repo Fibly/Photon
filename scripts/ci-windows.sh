@@ -40,6 +40,7 @@ run() {
 }
 
 run clippy --features full-stack --all-targets -- -D warnings
+run clippy --all-features --all-targets -- -D warnings
 run check
 run test --lib
 run test --lib --features audio
@@ -47,6 +48,7 @@ run test --lib --features vulkan
 run check --features ffmpeg
 run test --lib --features "ffmpeg audio"
 run test --lib --features full-stack
+run test --lib --all-features
 run check --features full-stack --examples
 run test --features full-stack --test playback_integration
 

@@ -222,19 +222,16 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
                         // which minimal FFmpeg builds disable). Decode the
                         // packet payload with the `image` crate instead of
                         // dropping the frame.
-                        match try_decode_still_image(
+                        if let Some(outcome) = try_decode_still_image(
                             &packet,
                             &frame_tx,
                             &control_rx,
                             &mut min_seek_epoch,
                         )? {
-                            Some(outcome) => {
-                                if outcome.finish(&mut stream_decoders, &mut current_options) {
-                                    return Ok(());
-                                }
-                                continue;
+                            if outcome.finish(&mut stream_decoders, &mut current_options) {
+                                return Ok(());
                             }
-                            None => {}
+                            continue;
                         }
                         decode_errors.report(&format!(
                             "video decoder open failed for stream {} in '{}' (retrying): {err}",
@@ -948,7 +945,6 @@ impl VideoStreamDecoderState {
         convert_to_yuv420p: bool,
         wait_for_eof: bool,
     ) -> Result<DecodeOutcome> {
-        let mut decoded = ffmpeg::frame::Video::empty();
         loop {
             // Poll controls per frame, not just per packet: a flush must not
             // wait for the rest of a multi-frame packet (large keyframes can
@@ -957,10 +953,11 @@ impl VideoStreamDecoderState {
                 ControlPoll::Empty => {}
                 ControlPoll::Outcome(outcome) => return Ok(outcome),
             }
+            let mut decoded = ffmpeg::frame::Video::empty();
             match self.decoder.receive_frame(&mut decoded) {
                 Ok(()) => {
                     let output_frame =
-                        self.build_decoded_frame(&decoded, packet, convert_to_yuv420p)?;
+                        self.build_decoded_frame(decoded, packet, convert_to_yuv420p)?;
                     match send_frame_with_control(
                         control_rx,
                         min_seek_epoch,
@@ -994,27 +991,25 @@ impl VideoStreamDecoderState {
 
     fn build_decoded_frame(
         &mut self,
-        frame: &ffmpeg::frame::Video,
+        frame: ffmpeg::frame::Video,
         packet: &DemuxedPacket,
         convert_to_yuv420p: bool,
     ) -> Result<DecodedVideoFrame> {
-        let mut converted = None;
-        let mut pixel_format = map_pixel_format(frame.format());
-        if pixel_format.is_none() && convert_to_yuv420p {
-            converted = Some(self.convert_frame_to_yuv420p(frame)?);
-            if let Some(converted_frame) = converted.as_ref() {
-                pixel_format = map_pixel_format(converted_frame.format());
-            }
-        }
-        let Some(pixel_format) = pixel_format else {
+        // swscale drops side data. Capture it before moving the source.
+        let hdr_metadata = parse_hdr_metadata(&frame);
+        let source_frame = if convert_to_yuv420p && map_pixel_format(frame.format()).is_none() {
+            self.convert_frame_to_yuv420p(&frame)?
+        } else {
+            frame
+        };
+        let Some(pixel_format) = map_pixel_format(source_frame.format()) else {
             return Err(backend_error(format!(
                 "unsupported decoded pixel format {:?} for stream {}",
-                frame.format(),
+                source_frame.format(),
                 packet.stream_index
             )));
         };
 
-        let source_frame = converted.as_ref().unwrap_or(frame);
         let width = source_frame.width();
         let height = source_frame.height();
         let color_space = map_color_space(source_frame.color_space());
@@ -1028,7 +1023,7 @@ impl VideoStreamDecoderState {
             .or(packet.pts)
             .unwrap_or(MediaTime::ZERO);
         let duration = packet.duration;
-        let planes = copy_video_planes(source_frame, pixel_format)?;
+        let planes = video_planes(source_frame, pixel_format)?;
 
         let mut decoded = DecodedVideoFrame::new(
             packet.stream_index,
@@ -1043,11 +1038,7 @@ impl VideoStreamDecoderState {
             sample_aspect_ratio,
             planes,
         );
-        // Side data is read from the original frame: the scaler output drops
-        // it, so reading from `source_frame` would lose it on converted
-        // frames.
-        decoded.hdr_metadata = parse_hdr_metadata(frame);
-
+        decoded.hdr_metadata = hdr_metadata;
         Ok(decoded)
     }
 
@@ -1531,21 +1522,53 @@ fn ffmpeg_packet_from_demuxed(
     Ok(ff_packet)
 }
 
-fn copy_video_planes(
-    frame: &ffmpeg::frame::Video,
+// A reference-counted AVFrame returned by receive_frame (or owned scaler
+// output) holds every plane until the last reader is done, even across a
+// seek, decoder shutdown or dropped frame. Never clone Video itself: that
+// would allocate another frame and copy all of its pixels.
+#[cfg(feature = "shared-frames")]
+struct FramePlane(Arc<ffmpeg::frame::Video>, usize);
+
+#[cfg(feature = "shared-frames")]
+impl AsRef<[u8]> for FramePlane {
+    fn as_ref(&self) -> &[u8] {
+        self.0.data(self.1)
+    }
+}
+
+fn video_planes(
+    frame: ffmpeg::frame::Video,
     pixel_format: VideoPixelFormat,
 ) -> Result<VideoPlanes> {
-    match pixel_format {
-        VideoPixelFormat::Yuv420p => Ok(VideoPlanes::Yuv420p {
-            y: VideoPlane::from_bytes(frame.data(0).to_vec(), frame.stride(0)),
-            u: VideoPlane::from_bytes(frame.data(1).to_vec(), frame.stride(1)),
-            v: VideoPlane::from_bytes(frame.data(2).to_vec(), frame.stride(2)),
-        }),
-        VideoPixelFormat::Nv12 => Ok(VideoPlanes::Nv12 {
-            y: VideoPlane::from_bytes(frame.data(0).to_vec(), frame.stride(0)),
-            uv: VideoPlane::from_bytes(frame.data(1).to_vec(), frame.stride(1)),
-        }),
+    let count = match pixel_format {
+        VideoPixelFormat::Yuv420p => 3,
+        VideoPixelFormat::Nv12 => 2,
+    };
+    // ffmpeg-next casts a signed linesize to usize. Never form a slice from
+    // a negative stride: Photon expects top-to-bottom planes.
+    if frame.planes() < count || (0..count).any(|i| frame.stride(i) > i32::MAX as usize) {
+        return Err(backend_error("invalid video plane layout".into()));
     }
+    #[cfg(feature = "shared-frames")]
+    let frame = Arc::new(frame);
+    let plane = |index| VideoPlane {
+        stride: frame.stride(index),
+        #[cfg(feature = "shared-frames")]
+        bytes: bytes::Bytes::from_owner(FramePlane(frame.clone(), index)),
+        #[cfg(not(feature = "shared-frames"))]
+        bytes: Arc::from(frame.data(index)),
+    };
+    Ok(match pixel_format {
+        VideoPixelFormat::Yuv420p => VideoPlanes::Yuv420p {
+            y: plane(0),
+            u: plane(1),
+            v: plane(2),
+        },
+        VideoPixelFormat::Nv12 => VideoPlanes::Nv12 {
+            y: plane(0),
+            uv: plane(1),
+        },
+    })
 }
 
 fn collect_interleaved_f32_samples(frame: &ffmpeg::frame::Audio) -> Result<Vec<f32>> {
@@ -2331,6 +2354,9 @@ fn merge_bitmaps(mut bitmaps: Vec<SubtitleBitmap>) -> Option<SubtitleBitmap> {
 }
 
 #[cfg(test)]
+mod planes;
+
+#[cfg(test)]
 mod idle_tests {
     use super::*;
     use crossbeam_channel::bounded;
@@ -2344,7 +2370,8 @@ mod idle_tests {
         tx.send(DecoderControl::SetSource {
             source_uri: "second".into(),
             options: next.clone(),
-        }).unwrap();
+        })
+        .unwrap();
         let outcome = send_frame_with_control(&rx, &mut 0, &output, 99, "test").unwrap();
         assert!(!outcome.finish(&mut HashMap::<DecoderKey, ()>::new(), &mut options));
         assert!(Arc::ptr_eq(&next, &options));
