@@ -25,8 +25,56 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
 }
 
+// CPAL 0.15 caches its WASAPI enumerator for the process, but initializes
+// COM only on the thread that creates it. An output worker can disappear
+// immediately (for example, on a machine without a default endpoint). Keep
+// enumeration on one live apartment across failed opens and engine restarts.
+// The audio callback and the stream still run on their own threads.
+#[cfg(windows)]
+fn device_query<T: Send + 'static>(
+    query: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    type Query = Box<dyn FnOnce() + Send>;
+    static QUERIES: std::sync::OnceLock<Option<Sender<Query>>> = std::sync::OnceLock::new();
+
+    let queries = QUERIES.get_or_init(|| {
+        let (sender, receiver) = crossbeam_channel::unbounded::<Query>();
+        thread::Builder::new()
+            .name("cpal-device-enumerator".into())
+            .spawn(move || {
+                for query in receiver {
+                    query();
+                }
+            })
+            .ok()
+            .map(|_| sender)
+    });
+    let unavailable = || EngineError::Backend {
+        component: "cpal-audio-output",
+        message: "audio device enumerator unavailable".into(),
+    };
+    let (reply, response) = bounded(1);
+    queries
+        .as_ref()
+        .ok_or_else(unavailable)?
+        .send(Box::new(move || {
+            let _ = reply.send(query());
+        }))
+        .map_err(|_| unavailable())?;
+    response.recv().map_err(|_| unavailable())?
+}
+
 /// Lists output devices on the default host.
 pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>> {
+    #[cfg(windows)]
+    {
+        device_query(enumerate_outputs)
+    }
+    #[cfg(not(windows))]
+    enumerate_outputs()
+}
+
+fn enumerate_outputs() -> Result<Vec<AudioDeviceInfo>> {
     let host = cpal::default_host();
     let default_name = host
         .default_output_device()
@@ -54,6 +102,16 @@ pub fn list_output_devices() -> Result<Vec<AudioDeviceInfo>> {
 /// Resolves an output device by (case-insensitive) name; `None` selects the
 /// default device.
 fn resolve_output_device(device_name: Option<&str>) -> Result<cpal::Device> {
+    #[cfg(windows)]
+    {
+        let name = device_name.map(str::to_owned);
+        device_query(move || find_output_device(name.as_deref()))
+    }
+    #[cfg(not(windows))]
+    find_output_device(device_name)
+}
+
+fn find_output_device(device_name: Option<&str>) -> Result<cpal::Device> {
     let host = cpal::default_host();
     let Some(wanted) = device_name else {
         return host
@@ -493,6 +551,21 @@ mod tests {
     };
 
     use super::{CpalAudioOutputSink, OutputCommand, QueuedAudioChunk, apply_output_gain};
+
+    // Missing endpoints are expected on hosted runners. A failed query
+    // must leave the next engine free to try again from a fresh thread.
+    #[cfg(windows)]
+    #[test]
+    fn windows_device_queries_survive_the_first_worker_exiting() {
+        for _ in 0..3 {
+            std::thread::spawn(|| {
+                let _ = super::default_output_stream_config();
+                let _ = super::list_output_devices();
+            })
+            .join()
+            .unwrap();
+        }
+    }
 
     #[test]
     fn only_accepted_audio_requires_a_device_flush() {
