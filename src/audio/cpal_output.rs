@@ -470,6 +470,12 @@ fn run_cpal_audio_output_worker(
     let callback_volume = volume.clone();
     let callback_muted = muted.clone();
 
+    // Resolving the format is needed to configure the decoder. Starting
+    // a live device clock is not: a library window or a silent video may
+    // never submit any samples. Leave that endpoint idle until first use.
+    let Some(first) = wait_for_audio(&command_rx) else {
+        return Ok(());
+    };
     let channels = usize::from(stream_config.channels);
     let stream = device
         .build_output_stream(
@@ -498,12 +504,12 @@ fn run_cpal_audio_output_worker(
 
     let _stream = stream;
 
-    loop {
-        match command_rx.recv() {
-            Ok(OutputCommand::Push { chunk, reply }) => {
+    for command in std::iter::once(first).chain(command_rx) {
+        match command {
+            OutputCommand::Push { chunk, reply } => {
                 let _ = reply.send(ingress.push_chunk(chunk));
             }
-            Ok(OutputCommand::Flush { reply }) => {
+            OutputCommand::Flush { reply } => {
                 let result = if ingress.flush_and_wait(FLUSH_APPLY_TIMEOUT) {
                     Ok(())
                 } else {
@@ -515,14 +521,30 @@ fn run_cpal_audio_output_worker(
                 };
                 let _ = reply.send(result);
             }
-            Ok(OutputCommand::Shutdown { reply }) => {
+            OutputCommand::Shutdown { reply } => {
                 ingress.flush();
                 let _ = reply.send(Ok(()));
                 return Ok(());
             }
-            Err(_) => return Ok(()),
         }
     }
+    Ok(())
+}
+
+fn wait_for_audio(commands: &Receiver<OutputCommand>) -> Option<OutputCommand> {
+    while let Ok(command) = commands.recv() {
+        match command {
+            OutputCommand::Push { .. } => return Some(command),
+            OutputCommand::Flush { reply } => {
+                let _ = reply.send(Ok(()));
+            }
+            OutputCommand::Shutdown { reply } => {
+                let _ = reply.send(Ok(()));
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// Applies gain/mute to a rendered callback buffer without affecting the
@@ -565,6 +587,38 @@ mod tests {
             .join()
             .unwrap();
         }
+    }
+
+    #[test]
+    fn silence_never_starts_an_output_stream_and_first_audio_is_preserved() {
+        let (tx, rx) = crossbeam_channel::bounded(3);
+        let (reply, results) = crossbeam_channel::bounded(3);
+        tx.send(OutputCommand::Flush {
+            reply: reply.clone(),
+        })
+        .unwrap();
+        tx.send(OutputCommand::Shutdown {
+            reply: reply.clone(),
+        })
+        .unwrap();
+        assert!(super::wait_for_audio(&rx).is_none());
+        for _ in 0..2 {
+            results.try_recv().unwrap().unwrap();
+        }
+        let chunk = QueuedAudioChunk::from_interleaved_f32(
+            crate::core::MediaTime::ZERO,
+            48_000,
+            2,
+            vec![0.25; 4],
+        )
+        .unwrap();
+        tx.send(OutputCommand::Push { chunk, reply }).unwrap();
+        let Some(OutputCommand::Push { chunk, .. }) = super::wait_for_audio(&rx) else {
+            panic!("lost first chunk");
+        };
+        assert_eq!(&*chunk.samples, &[0.25; 4]);
+        drop(tx);
+        assert!(super::wait_for_audio(&rx).is_none());
     }
 
     #[test]
