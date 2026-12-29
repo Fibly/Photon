@@ -158,6 +158,7 @@ Performance notes:
 - The shader is compiled from `src/renderer/shaders/present.wgsl` to SPIR-V at build time (`build.rs` + `naga`), so no runtime shader compiler is needed.
 - Decode remains software-side (FFmpeg), so playback cost can still be decode-bound, especially at 4K.
 - Audio clock pacing uses the CPAL sink; set `MEDIA_PLAYBACK_NULL_AUDIO=1` to force silent playback on the wall clock (useful for diagnosing audio device issues).
+- Device setup queries the output format first. The stream opens when the first audio arrives. A stalled format query fails after two seconds. If the stream fails to open or times out after two seconds, the engine continues silently on the wall clock. The output monitor reports a sample rate of zero. Recreate the engine to retry after restoring the audio device.
 
 ## Terminal CLI
 

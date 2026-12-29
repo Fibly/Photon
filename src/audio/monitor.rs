@@ -49,7 +49,7 @@ impl OutputMonitor {
         }
     }
 
-    /// Zero until the device has been configured.
+    /// Zero before configuration or if the output stream could not start.
     pub fn sample_rate(&self) -> u32 {
         self.rate.load(Ordering::Acquire)
     }
