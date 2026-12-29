@@ -217,9 +217,10 @@ impl DemuxerWorker for FfmpegDemuxer {
                 // decode anything after the seek (dropping them makes HEVC
                 // fail with "Could not find ref with POC" and grind through
                 // undecodable frames). The engine hides pre-target video
-                // frames instead. Audio/subtitle frames are independent, so
-                // they are skipped up to the target.
-                if packet.stream_kind != StreamKind::Video
+                // frames instead. A subtitle can start before the seek and
+                // still cover it, especially when switching tracks mid-cue.
+                // Let the scheduler check the decoded cue's end time.
+                if packet.stream_kind == StreamKind::Audio
                     && packet_pts.as_micros() < target.as_micros()
                 {
                     continue;

@@ -36,6 +36,7 @@ pub(crate) enum SchedulerControl {
     /// cues tagged with the new source from now on.
     SetSource {
         source_uri: Arc<str>,
+        reply_tx: Sender<crate::error::Result<()>>,
     },
     /// The playback position jumped; re-derive the displayable cue set.
     Seek {
@@ -116,13 +117,7 @@ impl SubtitleScheduler {
 
     /// Replaces the loaded source, dropping every retained cue.
     pub(crate) fn set_source(&mut self, source_uri: Arc<str>) {
-        if self
-            .source_uri
-            .as_ref()
-            .is_some_and(|current| *current == source_uri)
-        {
-            return;
-        }
+        // A subtitle track switch can reload the same URI.
         self.source_uri = Some(source_uri);
         self.cues.clear();
         self.visible.clear();
@@ -308,9 +303,9 @@ pub(crate) fn run_subtitle_scheduler(
     let mut cue_rx_open = cue_rx;
 
     loop {
-        // Without any cue a clock tick cannot change the display. Block
-        // until a cue arrives or the runtime asks us to seek or stop.
-        let timer = if scheduler.cues.is_empty() {
+        // Old cues are retained for seeks. Once all of them have ended,
+        // wait for input rather than polling the clock for the rest of the film.
+        let timer = if scheduler.next_start.is_none() && scheduler.visible.is_empty() {
             never()
         } else {
             after(wake_timeout(
@@ -322,11 +317,15 @@ pub(crate) fn run_subtitle_scheduler(
 
         select_biased! {
             recv(control_rx) -> message => match message {
-                Ok(SchedulerControl::SetSource { source_uri }) => {
+                Ok(SchedulerControl::SetSource { source_uri, reply_tx }) => {
+                    // The decoder is flushed and the next demuxer has not
+                    // started yet. This includes stale same-URI track cues.
+                    while cue_rx_open.try_recv().is_ok() {}
                     scheduler.set_source(source_uri);
-                    if let Ok(mut slot) = active_slot.lock() {
-                        *slot = None;
+                    if active_slot.lock().is_ok_and(|mut slot| slot.take().is_some()) {
+                        let _ = event_tx.send(PlaybackEvent::SubtitleCleared);
                     }
+                    let _ = reply_tx.send(Ok(()));
                 }
                 Ok(SchedulerControl::Seek { position_micros }) => {
                     let transitions = scheduler.seek(position_micros);
@@ -605,6 +604,58 @@ mod tests {
             shown(&scheduler.seek(1_000_000)),
             [&SubtitleCue::text(0, 2_000_000, "straddles")]
         );
+    }
+
+    #[test]
+    fn switching_tracks_in_the_same_file_clears_both_the_active_slot_and_the_display() {
+        use super::{SchedulerControl, run_subtitle_scheduler};
+        use crate::{
+            clock::{ClockConfig, MasterClock},
+            core::MediaTime,
+            events::PlaybackEvent,
+        };
+        use crossbeam_channel::unbounded;
+        use std::{sync::Mutex, time::Duration};
+
+        let (cues, cue_rx) = unbounded();
+        let (control, control_rx) = unbounded();
+        let (events, event_rx) = unbounded();
+        let slot = Arc::new(Mutex::new(None));
+        let active = slot.clone();
+        let worker = std::thread::spawn(move || {
+            let clock = Arc::new(MasterClock::new(MediaTime::ZERO, ClockConfig::default()));
+            clock.pause();
+            run_subtitle_scheduler(cue_rx, control_rx, clock, active, events, 1024).unwrap();
+        });
+        let wait = Duration::from_secs(5);
+        let reset = || {
+            let (reply_tx, reply_rx) = unbounded();
+            control
+                .send(SchedulerControl::SetSource {
+                    source_uri: source(),
+                    reply_tx,
+                })
+                .unwrap();
+            reply_rx.recv_timeout(wait).unwrap().unwrap();
+        };
+        reset();
+        cues.send(text_cue(0, 1_000_000, "first")).unwrap();
+        assert!(matches!(event_rx.recv_timeout(wait).unwrap(),
+            PlaybackEvent::SubtitleCue(cue) if cue.text == "first"));
+        reset();
+        assert!(matches!(
+            event_rx.recv_timeout(wait).unwrap(),
+            PlaybackEvent::SubtitleCleared
+        ));
+        assert!(slot.lock().unwrap().is_none());
+        control
+            .send(SchedulerControl::Seek { position_micros: 0 })
+            .unwrap();
+        cues.send(text_cue(0, 1_000_000, "second")).unwrap();
+        assert!(matches!(event_rx.recv_timeout(wait).unwrap(),
+            PlaybackEvent::SubtitleCue(cue) if cue.text == "second"));
+        control.send(SchedulerControl::Shutdown).unwrap();
+        worker.join().unwrap();
     }
 
     #[test]

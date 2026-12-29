@@ -1286,13 +1286,14 @@ impl EngineControl {
             source_uri: source_uri.clone(),
             options,
         })?;
-        // The scheduler only accepts cues tagged with the current source, so
-        // cues still in flight from the previous source are dropped by the
-        // scheduler itself rather than racing this reset.
-        self.send_subtitle_scheduler(SchedulerControl::SetSource { source_uri })?;
         self.flush_video_decoder()?;
         self.flush_audio_decoder()?;
         self.flush_subtitle_decoder()?;
+        // Track switches may keep the same URI. Drain the old cue queue
+        // while its producer is stopped, before starting the new demuxer.
+        let (reply_tx, reply_rx) = bounded(1);
+        self.send_subtitle_scheduler(SchedulerControl::SetSource { source_uri, reply_tx })?;
+        wait_for_flush_reply(reply_rx, "subtitle scheduler control")?;
         self.flush_audio_sink()?;
         // Drain frames of the previous source AFTER the decoder flushes and
         // BEFORE the demuxer is told to load: every stage is idle here, so
