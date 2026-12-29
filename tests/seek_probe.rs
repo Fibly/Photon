@@ -24,7 +24,7 @@ fn probe_seek_to_zero() {
         return;
     };
 
-    ffmpeg::init().expect("ffmpeg init");
+    media_playback_engine::init_ffmpeg().expect("ffmpeg init");
     let mut input = ffmpeg::format::input(&media_path).expect("open");
 
     // Read ~2 seconds of packets.

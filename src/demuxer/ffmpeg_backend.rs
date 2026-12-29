@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use ffmpeg_next as ffmpeg;
 
 use crate::{
@@ -24,6 +24,7 @@ use super::{
 
 #[derive(Debug, Clone)]
 pub struct FfmpegDemuxerConfig {
+    /// Retained for compatibility. Idle demuxers now block on controls.
     pub idle_wait: Duration,
     pub max_packet_size_bytes: usize,
     /// When set, each successful load publishes per-stream codec parameters
@@ -66,7 +67,7 @@ impl DemuxerWorker for FfmpegDemuxer {
         packet_tx: Sender<DemuxedPacket>,
         event_sink: EventSink,
     ) -> Result<()> {
-        ffmpeg::init()
+        crate::init_ffmpeg()
             .map_err(|err| backend_error(format!("failed to initialize ffmpeg: {err}")))?;
 
         let mut active_input: Option<ActiveInput> = None;
@@ -82,57 +83,32 @@ impl DemuxerWorker for FfmpegDemuxer {
         let read_errors = crate::error::ErrorLogger::default();
 
         loop {
-            match control_rx.try_recv() {
-                Ok(control) => {
-                    if apply_control(
-                        control,
-                        &mut active_input,
-                        &mut playing,
-                        &mut seek_target,
-                        &mut seek_epoch,
-                        &mut hold_packets,
-                        &event_sink,
-                        &self.config.parameters_slot,
-                    )? {
-                        return Ok(());
-                    }
-                    continue;
+            // Held or paused without a pending seek, only a control can
+            // make progress. A paused scrub still emits the target packets.
+            let disconnected = || EngineError::ChannelDisconnected {
+                channel: "demux control channel",
+            };
+            let control = if hold_packets || (!playing && seek_target.is_none()) {
+                Some(control_rx.recv().map_err(|_| disconnected())?)
+            } else {
+                match control_rx.try_recv() {
+                    Ok(control) => Some(control),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => return Err(disconnected()),
                 }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => {
-                    return Err(EngineError::ChannelDisconnected {
-                        channel: "demux control channel",
-                    });
-                }
-            }
-
-            // Park while no packets should be emitted: held (mid-seek flush),
-            // paused without a pending seek, or with no source at all. A
-            // pending seek target while paused means paused scrubbing: the
-            // demuxer emits exactly the packets needed to satisfy the seek
-            // so the target frame gets decoded and rendered, then parks.
-            if hold_packets || (!playing && seek_target.is_none()) {
-                match control_rx.recv_timeout(self.config.idle_wait) {
-                    Ok(control) => {
-                        if apply_control(
-                            control,
-                            &mut active_input,
-                            &mut playing,
-                            &mut seek_target,
-                            &mut seek_epoch,
-                            &mut hold_packets,
-                            &event_sink,
-                            &self.config.parameters_slot,
-                        )? {
-                            return Ok(());
-                        }
-                    }
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err(EngineError::ChannelDisconnected {
-                            channel: "demux control channel",
-                        });
-                    }
+            };
+            if let Some(control) = control {
+                if apply_control(
+                    control,
+                    &mut active_input,
+                    &mut playing,
+                    &mut seek_target,
+                    &mut seek_epoch,
+                    &mut hold_packets,
+                    &event_sink,
+                    &self.config.parameters_slot,
+                )? {
+                    return Ok(());
                 }
                 continue;
             }

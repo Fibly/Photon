@@ -58,7 +58,7 @@ struct HlsFixture {
 
 impl HlsFixture {
     fn generate() -> Self {
-        ffmpeg_next::init().expect("ffmpeg should initialize");
+        media_playback_engine::init_ffmpeg().expect("ffmpeg should initialize");
 
         let root = std::env::temp_dir().join(format!(
             "mpe-hls-{}-{}",

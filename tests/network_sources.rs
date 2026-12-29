@@ -62,7 +62,7 @@ macro_rules! require_network {
             eprintln!("skipping network test: linked FFmpeg build has no network support");
             return;
         }
-        ffmpeg_next::init().expect("ffmpeg should initialize");
+        media_playback_engine::init_ffmpeg().expect("ffmpeg should initialize");
     };
 }
 

@@ -101,7 +101,7 @@ impl VideoDecoderWorker for FfmpegVideoDecoder {
         control_rx: Receiver<DecoderControl>,
         frame_tx: Sender<DecodedVideoFrame>,
     ) -> Result<()> {
-        ffmpeg::init()
+        crate::init_ffmpeg()
             .map_err(|err| backend_error(format!("failed to initialize ffmpeg: {err}")))?;
 
         let mut stream_decoders: HashMap<DecoderKey, VideoStreamDecoderState> = HashMap::new();
@@ -587,7 +587,7 @@ impl AudioDecoderWorker for FfmpegAudioDecoder {
         control_rx: Receiver<DecoderControl>,
         frame_tx: Sender<DecodedAudioFrame>,
     ) -> Result<()> {
-        ffmpeg::init()
+        crate::init_ffmpeg()
             .map_err(|err| audio_backend_error(format!("failed to initialize ffmpeg: {err}")))?;
 
         let mut stream_decoders: HashMap<DecoderKey, AudioStreamDecoderState> = HashMap::new();
@@ -1875,7 +1875,7 @@ impl SubtitleDecoderWorker for FfmpegSubtitleDecoder {
         control_rx: Receiver<DecoderControl>,
         cue_tx: Sender<DecodedSubtitleCue>,
     ) -> Result<()> {
-        ffmpeg::init()
+        crate::init_ffmpeg()
             .map_err(|err| subtitle_backend_error(format!("failed to initialize ffmpeg: {err}")))?;
 
         let mut stream_decoders: HashMap<DecoderKey, SubtitleStreamDecoderState> = HashMap::new();

@@ -337,7 +337,7 @@ fn run_doctor(binary_name: &str) {    println!("Media Playback Engine doctor");
     };
 
     #[cfg(feature = "ffmpeg")]
-    if ffmpeg_next::init().is_ok() {
+    if media_playback_engine::init_ffmpeg().is_ok() {
         checks.push(ffmpeg_capability_check());
     }
 

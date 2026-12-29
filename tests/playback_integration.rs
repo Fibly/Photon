@@ -91,7 +91,7 @@ fn ffmpeg_reports_source_stream_rates() {
         return;
     };
 
-    ffmpeg_next::init().expect("ffmpeg should initialize");
+    media_playback_engine::init_ffmpeg().expect("ffmpeg should initialize");
 
     let input = ffmpeg_next::format::input(&media_path).expect("media should open");
     let duration_secs = input.duration() as f64 / 1_000_000.0;

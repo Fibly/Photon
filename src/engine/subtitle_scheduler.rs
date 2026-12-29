@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use crossbeam_channel::{Receiver, Sender, never, select};
+use crossbeam_channel::{Receiver, Sender, after, never, select_biased};
 
 use crate::{
     clock::MasterClock,
@@ -34,9 +34,13 @@ const MIN_SYNC_INTERVAL: Duration = Duration::from_millis(1);
 pub(crate) enum SchedulerControl {
     /// The loaded source changed; drop every retained cue and only accept
     /// cues tagged with the new source from now on.
-    SetSource { source_uri: Arc<str> },
+    SetSource {
+        source_uri: Arc<str>,
+    },
     /// The playback position jumped; re-derive the displayable cue set.
-    Seek { position_micros: i64 },
+    Seek {
+        position_micros: i64,
+    },
     Shutdown,
 }
 
@@ -59,6 +63,9 @@ pub(crate) enum SubtitleTransition {
 struct ScheduledCue {
     id: u64,
     cue: SubtitleCue,
+    /// Latest end across this cue and all earlier starts. This prefix
+    /// maximum lets a backward seek find even a long overlapping cue.
+    max_end: i64,
     /// Memory footprint for retention accounting.
     bytes: usize,
 }
@@ -73,13 +80,16 @@ struct ScheduledCue {
 pub(crate) struct SubtitleScheduler {
     source_uri: Option<Arc<str>>,
     cues: VecDeque<ScheduledCue>,
-    visible: Vec<u64>,
+    /// Visible cue IDs and their end times. Reuse both vectors between syncs.
+    visible: Vec<(u64, i64)>,
+    scratch: Vec<(u64, i64)>,
+    active: Option<u64>,
+    next_start: Option<i64>,
     next_cue_id: u64,
     retained_bytes: usize,
     history_budget_bytes: usize,
-    /// Newest position seen by a sync; only cues that ended before it are
-    /// eligible for budget eviction.
-    newest_position_micros: i64,
+    /// Only cues that ended before the current position can be evicted.
+    position_micros: i64,
 }
 
 impl SubtitleScheduler {
@@ -88,10 +98,13 @@ impl SubtitleScheduler {
             source_uri: None,
             cues: VecDeque::new(),
             visible: Vec::new(),
+            scratch: Vec::new(),
+            active: None,
+            next_start: None,
             next_cue_id: 0,
             retained_bytes: 0,
             history_budget_bytes: history_budget_bytes.max(1),
-            newest_position_micros: i64::MIN,
+            position_micros: i64::MIN,
         }
     }
 
@@ -113,6 +126,9 @@ impl SubtitleScheduler {
         self.source_uri = Some(source_uri);
         self.cues.clear();
         self.visible.clear();
+        self.active = None;
+        self.next_start = None;
+        self.position_micros = i64::MIN;
         self.retained_bytes = 0;
     }
 
@@ -133,150 +149,143 @@ impl SubtitleScheduler {
             return;
         }
 
-        let bytes = cue.text.len() + cue.bitmap.as_ref().map_or(0, |b| b.rgba.len());
-        let duplicate = self.cues.iter().any(|existing| {
-            existing.cue.start_micros == cue.start_micros
-                && existing.cue.end_micros == cue.end_micros
-                && existing.cue.text == cue.text
-                && existing.bytes == bytes
-        });
-        if duplicate {
-            return;
-        }
-
-        self.cues.push_back(ScheduledCue {
+        // The common case is an append. For stragglers, preserve arrival
+        // order at equal timestamps and examine only that group for repeats.
+        let start = cue.start_micros;
+        let mut entry = ScheduledCue {
             id: self.next_cue_id,
-            bytes,
+            bytes: cue.text.len() + cue.bitmap.as_ref().map_or(0, |b| b.rgba.len()),
+            max_end: cue.end_micros,
             cue,
-        });
+        };
+        let bytes = entry.bytes;
+        if self
+            .cues
+            .back()
+            .is_none_or(|last| last.cue.start_micros < start)
+        {
+            if let Some(last) = self.cues.back() {
+                entry.max_end = entry.max_end.max(last.max_end);
+            }
+            self.cues.push_back(entry);
+        } else {
+            let index = self
+                .cues
+                .partition_point(|other| other.cue.start_micros <= start);
+            if self
+                .cues
+                .range(..index)
+                .rev()
+                .take_while(|other| other.cue.start_micros == start)
+                .any(|other| other.cue == entry.cue)
+            {
+                return;
+            }
+            if index > 0 {
+                entry.max_end = entry.max_end.max(self.cues[index - 1].max_end);
+            }
+            let max_end = entry.max_end;
+            self.cues.insert(index, entry);
+            for other in self.cues.range_mut(index + 1..) {
+                if other.max_end >= max_end {
+                    break;
+                }
+                other.max_end = max_end;
+            }
+        }
+        if start > self.position_micros {
+            self.next_start = Some(self.next_start.map_or(start, |next| next.min(start)));
+        }
         self.next_cue_id = self.next_cue_id.wrapping_add(1);
-
-        // Keep the retained set ordered by display time (cue packets almost
-        // always arrive in order; this only fixes up stragglers).
-        sort_retained(&mut self.cues);
+        self.retained_bytes += bytes;
         self.evict_expired();
     }
 
-    /// Re-derives the displayable cue set at `position`.
     pub(crate) fn sync(&mut self, position_micros: i64) -> Vec<SubtitleTransition> {
-        let now_visible = self.displayable(position_micros);
-        self.transition_to(now_visible, position_micros)
+        self.update(position_micros, false)
     }
 
-    /// Re-derives the displayable cue set after a position jump.
-    ///
-    /// Unlike [`Self::sync`], a cue active at the new position is re-emitted
-    /// even when it was already displayed (its display context changed), and
-    /// a `Cleared` transition is produced whenever the new position sits
-    /// outside every cue.
+    /// A seek re-emits the visible set even if its identity didn't change.
     pub(crate) fn seek(&mut self, position_micros: i64) -> Vec<SubtitleTransition> {
-        let now_visible = self.displayable(position_micros);
+        self.update(position_micros, true)
+    }
+
+    fn update(&mut self, position: i64, seek: bool) -> Vec<SubtitleTransition> {
         let mut transitions = Vec::new();
-
-        if !self.visible.is_empty() && now_visible.is_empty() {
+        self.scratch.clear();
+        let first = self.cues.partition_point(|entry| entry.max_end <= position);
+        self.next_start = None;
+        let mut last_visible = None;
+        for entry in self.cues.range(first..) {
+            if entry.cue.start_micros > position {
+                self.next_start = Some(entry.cue.start_micros);
+                break;
+            }
+            if entry.cue.end_micros <= position {
+                continue;
+            }
+            let key = (entry.id, entry.cue.end_micros);
+            if seek || !self.visible.contains(&key) {
+                self.active = Some(entry.id);
+                transitions.push(SubtitleTransition::Shown(entry.cue.clone()));
+            }
+            self.scratch.push(key);
+            last_visible = Some(entry);
+        }
+        if !self.visible.is_empty() && self.scratch.is_empty() {
+            self.active = None;
             transitions.push(SubtitleTransition::Cleared);
+        } else if self
+            .active
+            .is_some_and(|id| !self.scratch.iter().any(|key| key.0 == id))
+        {
+            // A short overlapping cue ended. Restore the previous cue in
+            // the single active slot instead of leaving expired text there.
+            if let Some(entry) = last_visible {
+                self.active = Some(entry.id);
+                transitions.push(SubtitleTransition::Shown(entry.cue.clone()));
+            }
         }
-        for scheduled in &now_visible {
-            transitions.push(SubtitleTransition::Shown(scheduled.cue.clone()));
-        }
-
-        self.visible = now_visible.iter().map(|scheduled| scheduled.id).collect();
-        self.newest_position_micros = self.newest_position_micros.max(position_micros);
+        std::mem::swap(&mut self.visible, &mut self.scratch);
+        self.position_micros = position;
         self.evict_expired();
         transitions
     }
 
-    /// Timestamp of the next cue boundary (a future cue start, or the end of
-    /// a currently displayed cue), for wake scheduling.
+    /// Earliest future start or visible end, without scanning the history.
     pub(crate) fn next_boundary(&self, position_micros: i64) -> Option<i64> {
-        let mut boundary: Option<i64> = None;
-        for scheduled in &self.cues {
-            let start = scheduled.cue.start_micros;
-            let end = scheduled.cue.end_micros;
-            if start > position_micros {
-                boundary = Some(boundary.map_or(start, |current: i64| current.min(start)));
-            }
-            if self.visible.contains(&scheduled.id) && end > position_micros {
-                boundary = Some(boundary.map_or(end, |current: i64| current.min(end)));
-            }
-        }
-        boundary
+        let next = if position_micros == self.position_micros {
+            self.next_start
+        } else {
+            let index = self
+                .cues
+                .partition_point(|entry| entry.cue.start_micros <= position_micros);
+            self.cues.get(index).map(|entry| entry.cue.start_micros)
+        };
+        next.into_iter()
+            .chain(
+                self.visible
+                    .iter()
+                    .map(|&(_, end)| end)
+                    .filter(|&end| end > position_micros),
+            )
+            .min()
     }
 
-    fn displayable(&self, position_micros: i64) -> Vec<ScheduledCue> {
-        self.cues
-            .iter()
-            .filter(|scheduled| {
-                scheduled.cue.start_micros <= position_micros
-                    && position_micros < scheduled.cue.end_micros
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn transition_to(
-        &mut self,
-        now_visible: Vec<ScheduledCue>,
-        position_micros: i64,
-    ) -> Vec<SubtitleTransition> {
-        let mut transitions = Vec::new();
-
-        for scheduled in &now_visible {
-            if !self.visible.contains(&scheduled.id) {
-                transitions.push(SubtitleTransition::Shown(scheduled.cue.clone()));
-            }
-        }
-        if !self.visible.is_empty() && now_visible.is_empty() {
-            transitions.push(SubtitleTransition::Cleared);
-        }
-
-        self.visible = now_visible.iter().map(|scheduled| scheduled.id).collect();
-        // The eviction watermark only ever moves forward: a backward sync at
-        // a position before retained cues must not make them evictable.
-        self.newest_position_micros = self.newest_position_micros.max(position_micros);
-        self.evict_expired();
-        transitions
-    }
-
-    /// Drops cues that ended before the newest observed position while the
-    /// retained set exceeds the byte budget, oldest first. Cues whose window
-    /// is still open or upcoming are never evicted.
     fn evict_expired(&mut self) {
-        self.retained_bytes = self.cues.iter().map(|scheduled| scheduled.bytes).sum();
-        while self.retained_bytes > self.history_budget_bytes {
-            let Some(front) = self.cues.front() else {
-                break;
-            };
-            if front.cue.end_micros > self.newest_position_micros {
-                break;
-            }
-            if let Some(removed) = self.cues.pop_front() {
-                self.retained_bytes = self.retained_bytes.saturating_sub(removed.bytes);
-            }
+        while self.retained_bytes > self.history_budget_bytes
+            && self
+                .cues
+                .front()
+                .is_some_and(|entry| entry.cue.end_micros <= self.position_micros)
+        {
+            let removed = self.cues.pop_front().unwrap();
+            self.retained_bytes -= removed.bytes;
         }
+        // A removed maximum may leave an overestimate in the prefix. It
+        // only widens the search on a backward seek. Every individual end
+        // is still checked, and no active or upcoming cue is dropped.
     }
-}
-
-/// Restores `cues` to display-time order. Cues almost always arrive in
-/// order, so a sorted run is detected without copying.
-fn sort_retained(cues: &mut VecDeque<ScheduledCue>) {
-    let (front, back) = cues.as_slices();
-    if back.is_empty()
-        && front
-            .windows(2)
-            .all(|window| window[0].cue.start_micros <= window[1].cue.start_micros)
-    {
-        return;
-    }
-    let mut sorted = Vec::from(cues.make_contiguous());
-    sorted.sort_by_key(|scheduled: &ScheduledCue| {
-        (
-            scheduled.cue.start_micros,
-            scheduled.cue.end_micros,
-            scheduled.id,
-        )
-    });
-    *cues = sorted.into();
 }
 
 /// Worker loop: drains decoded cues, syncs against the playback clock, and
@@ -294,15 +303,24 @@ pub(crate) fn run_subtitle_scheduler(
     history_budget_bytes: usize,
 ) -> crate::error::Result<()> {
     let mut scheduler = SubtitleScheduler::new(history_budget_bytes);
-    // When the subtitle decoder exits, this becomes None so the select stops
+    // When the subtitle decoder exits, replace its receiver to stop
     // waiting on a permanently-ready disconnected channel.
-    let mut cue_rx_open = Some(&cue_rx);
+    let mut cue_rx_open = cue_rx;
 
     loop {
-        let position_micros = clock.current_pts().as_micros();
-        let timeout = wake_timeout(&scheduler, position_micros);
+        // Without any cue a clock tick cannot change the display. Block
+        // until a cue arrives or the runtime asks us to seek or stop.
+        let timer = if scheduler.cues.is_empty() {
+            never()
+        } else {
+            after(wake_timeout(
+                &scheduler,
+                clock.current_pts().as_micros(),
+                clock.playback_rate(),
+            ))
+        };
 
-        select! {
+        select_biased! {
             recv(control_rx) -> message => match message {
                 Ok(SchedulerControl::SetSource { source_uri }) => {
                     scheduler.set_source(source_uri);
@@ -312,25 +330,25 @@ pub(crate) fn run_subtitle_scheduler(
                 }
                 Ok(SchedulerControl::Seek { position_micros }) => {
                     let transitions = scheduler.seek(position_micros);
-                    apply_transitions(&active_slot, &event_tx, &transitions);
+                    apply_transitions(&active_slot, &event_tx, transitions);
                 }
                 Ok(SchedulerControl::Shutdown) | Err(_) => return Ok(()),
             },
-            recv(cue_rx_open.unwrap_or(&never())) -> message => match message {
+            recv(cue_rx_open) -> message => match message {
                 Ok(decoded) => {
                     scheduler.insert(decoded);
                     let position = clock.current_pts().as_micros();
                     let transitions = scheduler.sync(position);
-                    apply_transitions(&active_slot, &event_tx, &transitions);
+                    apply_transitions(&active_slot, &event_tx, transitions);
                 }
                 // The subtitle decoder exited; keep servicing control
                 // messages until the runtime shuts down.
-                Err(_) => cue_rx_open = None,
+                Err(_) => cue_rx_open = never(),
             },
-            default(timeout) => {
+            recv(timer) -> _ => {
                 let position = clock.current_pts().as_micros();
                 let transitions = scheduler.sync(position);
-                apply_transitions(&active_slot, &event_tx, &transitions);
+                apply_transitions(&active_slot, &event_tx, transitions);
             }
         }
     }
@@ -340,7 +358,7 @@ pub(crate) fn run_subtitle_scheduler(
 fn apply_transitions(
     active_slot: &ActiveSubtitleSlot,
     event_tx: &Sender<PlaybackEvent>,
-    transitions: &[SubtitleTransition],
+    transitions: Vec<SubtitleTransition>,
 ) {
     for transition in transitions {
         match transition {
@@ -348,7 +366,7 @@ fn apply_transitions(
                 if let Ok(mut slot) = active_slot.lock() {
                     *slot = Some(cue.clone());
                 }
-                let _ = event_tx.send(PlaybackEvent::SubtitleCue(cue.clone()));
+                let _ = event_tx.send(PlaybackEvent::SubtitleCue(cue));
             }
             SubtitleTransition::Cleared => {
                 if let Ok(mut slot) = active_slot.lock() {
@@ -362,8 +380,8 @@ fn apply_transitions(
 
 /// Sleep until the next cue boundary (minus a small early-wake margin), or
 /// the idle cap when no cue is pending.
-fn wake_timeout(scheduler: &SubtitleScheduler, position_micros: i64) -> Duration {
-    let Some(boundary) = scheduler.next_boundary(position_micros) else {
+fn wake_timeout(scheduler: &SubtitleScheduler, position_micros: i64, rate: f32) -> Duration {
+    let Some(boundary) = scheduler.next_boundary(scheduler.position_micros) else {
         return MAX_SYNC_INTERVAL;
     };
 
@@ -371,7 +389,8 @@ fn wake_timeout(scheduler: &SubtitleScheduler, position_micros: i64) -> Duration
         .saturating_sub(BOUNDARY_EARLY_WAKE)
         .saturating_sub(position_micros)
         .max(0);
-    Duration::from_micros(until_boundary as u64).max(MIN_SYNC_INTERVAL)
+    Duration::from_micros((until_boundary as f64 / f64::from(rate)) as u64)
+        .clamp(MIN_SYNC_INTERVAL, MAX_SYNC_INTERVAL)
 }
 
 #[cfg(test)]
@@ -431,6 +450,126 @@ mod tests {
             .collect()
     }
 
+    /// Measure insertion and non-sequential access to a retained subtitle
+    /// track. Media decode, rendering and wall-clock waits are excluded.
+    #[test]
+    #[ignore = "run with --release and --nocapture"]
+    fn benchmark_subtitle_timeline() {
+        use std::time::Instant;
+        let mut scheduler = SubtitleScheduler::new(4 * 1024 * 1024);
+        scheduler.set_source(source());
+        let cues: Vec<_> = (0..10_000)
+            .map(|i| {
+                let start = i * 1_000_000;
+                text_cue(start, start + 750_000, &format!("Synthetic cue {i}"))
+            })
+            .collect();
+        let start = Instant::now();
+        for cue in cues {
+            scheduler.insert(cue);
+        }
+        let build = start.elapsed();
+        assert_eq!(scheduler.retained_cue_count(), 10_000);
+        let mut timings = Vec::new();
+        for i in 0..1_100 {
+            let pos = (i * 7919 % 10_000) * 1_000_000;
+            let start = Instant::now();
+            let transitions = scheduler.seek(pos);
+            let boundary = scheduler.next_boundary(pos);
+            let elapsed = start.elapsed();
+            assert_eq!(shown(&transitions)[0].start_micros, pos);
+            assert_eq!(boundary, Some(pos + 750_000));
+            if i >= 100 {
+                timings.push(elapsed.as_secs_f64() * 1000.0);
+            }
+        }
+        timings.sort_by(f64::total_cmp);
+        eprintln!(
+            "10k cues insert {:.6} ms, seek + boundary median {:.6} ms, p95 {:.6} ms",
+            build.as_secs_f64() * 1000.0,
+            timings[499],
+            timings[949]
+        );
+    }
+
+    #[test]
+    fn overlapping_out_of_order_cues_match_a_linear_scan_across_seeks() {
+        let mut scheduler = SubtitleScheduler::new(1_000_000);
+        scheduler.set_source(source());
+        let mut reference = Vec::new();
+        for i in 0..300 {
+            let start = (i * 79 % 97) * 10;
+            let end = start + 10 + ((i * 11) % 67);
+            let cue = text_cue(start, end, &format!("cue-{i}"));
+            reference.push(cue.cue.clone());
+            scheduler.insert(cue);
+        }
+        reference.sort_by_key(|cue| cue.start_micros);
+        for i in 0..1_100 {
+            let position = (i * 157 % 1_100) - 25;
+            let expected: Vec<_> = reference
+                .iter()
+                .filter(|cue| cue.start_micros <= position && position < cue.end_micros)
+                .collect();
+            let boundary = reference
+                .iter()
+                .flat_map(|cue| [cue.start_micros, cue.end_micros])
+                .filter(|&time| time > position)
+                .min();
+            assert_eq!(shown(&scheduler.seek(position)), expected);
+            assert_eq!(scheduler.next_boundary(position), boundary);
+            assert!(scheduler.sync(position).is_empty());
+        }
+    }
+
+    #[test]
+    fn overlapping_cues_restore_the_remaining_picture() {
+        let mut scheduler = SubtitleScheduler::new(1000);
+        scheduler.insert(text_cue(0, 125, "background"));
+        scheduler.insert(text_cue(10, 50, "foreground"));
+        assert_eq!(shown(&scheduler.sync(10)).len(), 2);
+        assert_eq!(shown(&scheduler.sync(50))[0].text, "background");
+        assert_eq!(scheduler.sync(125), [SubtitleTransition::Cleared]);
+    }
+
+    #[test]
+    fn source_changes_and_backward_seeks_reset_the_eviction_position() {
+        let mut scheduler = SubtitleScheduler::new(1);
+        scheduler.set_source(Arc::from("first.mp4"));
+        scheduler.sync(999);
+        scheduler.set_source(source());
+        scheduler.insert(text_cue(0, 20, "second"));
+        assert_eq!(shown(&scheduler.sync(10))[0].text, "second");
+        scheduler.sync(100);
+        assert_eq!(scheduler.retained_cue_count(), 0);
+        scheduler.seek(0);
+        scheduler.insert(text_cue(0, 20, "reloaded"));
+        assert_eq!(shown(&scheduler.sync(10))[0].text, "reloaded");
+    }
+
+    #[test]
+    fn different_bitmap_contents_at_the_same_timestamp_are_not_duplicates() {
+        let mut scheduler = SubtitleScheduler::new(1024);
+        scheduler.insert(bitmap_cue(5, 10, 1));
+        let mut different = bitmap_cue(5, 10, 1);
+        different.cue.bitmap.as_mut().unwrap().rgba = Arc::from([255, 0, 0, 255]);
+        scheduler.insert(different);
+        assert_eq!(shown(&scheduler.sync(5)).len(), 2);
+    }
+
+    #[test]
+    fn wake_delay_tracks_speed_and_crossed_boundaries() {
+        let mut scheduler = SubtitleScheduler::new(1024);
+        scheduler.insert(text_cue(102_000, 300_000, "about to show"));
+        scheduler.sync(0);
+        assert_eq!(super::wake_timeout(&scheduler, 0, 2.0).as_micros(), 50_000);
+        assert_eq!(super::wake_timeout(&scheduler, 0, 0.5).as_micros(), 200_000);
+        assert_eq!(
+            super::wake_timeout(&scheduler, 105_000, 1.0),
+            super::MIN_SYNC_INTERVAL
+        );
+    }
+
     #[test]
     fn cues_are_emitted_inside_their_window_only() {
         let mut scheduler = SubtitleScheduler::new(1024);
@@ -445,10 +584,7 @@ mod tests {
         // Still displayed: no new transition.
         assert!(shown(&scheduler.sync(1_500_000)).is_empty());
         // Window ends: cleared.
-        assert_eq!(
-            scheduler.sync(2_000_000),
-            vec![SubtitleTransition::Cleared]
-        );
+        assert_eq!(scheduler.sync(2_000_000), vec![SubtitleTransition::Cleared]);
     }
 
     #[test]
@@ -462,10 +598,7 @@ mod tests {
         );
 
         // Seek forward past the cue: cleared.
-        assert_eq!(
-            scheduler.seek(3_000_000),
-            vec![SubtitleTransition::Cleared]
-        );
+        assert_eq!(scheduler.seek(3_000_000), vec![SubtitleTransition::Cleared]);
 
         // Seek backward into the cue's window: re-shown (retained).
         assert_eq!(
@@ -530,10 +663,7 @@ mod tests {
         scheduler.insert(text_cue(10_000_000, 20_000_000, &text));
         scheduler.sync(0);
         assert_eq!(scheduler.retained_cue_count(), 1);
-        assert_eq!(
-            scheduler.next_boundary(0),
-            Some(10_000_000)
-        );
+        assert_eq!(scheduler.next_boundary(0), Some(10_000_000));
     }
 
     #[test]
@@ -542,11 +672,7 @@ mod tests {
         scheduler.set_source(source());
 
         for index in 0..4 {
-            scheduler.insert(bitmap_cue(
-                index * 1_000_000,
-                (index + 1) * 1_000_000,
-                512,
-            ));
+            scheduler.insert(bitmap_cue(index * 1_000_000, (index + 1) * 1_000_000, 512));
         }
         scheduler.sync(0);
         // Expired ones evicted first while the budget holds; nothing newer
